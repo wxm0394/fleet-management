@@ -44,13 +44,16 @@ var upgrader = websocket.Upgrader{
 }
 
 type ControlPlane struct {
-	store         *store.Store
-	issuer        acme.Issuer
-	renewingCerts sync.Map
-	sessions      sync.Map
-	authAttempts  sync.Map // key: client IP (string), value: *authAttempt
-	notionAPIKey  string
-	notionDBID    string
+	store           *store.Store
+	issuer          acme.Issuer
+	renewingCerts   sync.Map
+	sessions        sync.Map // key: nodeID (string), value: *yamux.Session
+	agentClients    sync.Map // key: nodeID (string), value: *http.Client (reused per session)
+	metricsCache    sync.Map // key: nodeID (string), value: protocol.NodeMetrics
+	lastOnlineState sync.Map // key: nodeID (string), value: bool
+	authAttempts    sync.Map // key: client IP (string), value: *authAttempt
+	notionAPIKey    string
+	notionDBID      string
 }
 
 type authAttempt struct {
@@ -146,6 +149,18 @@ func adminAuthMiddleware(cp *ControlPlane, adminPassword string, trustProxy bool
 			}
 		}
 
+		// Browser WebSocket connections (e.g. WebSSH /api/v1/nodes/{id}/pty) cannot send custom X-Admin-Key headers;
+		// allow ?admin_key= or ?token= query parameter authentication on PTY/WebSocket endpoints.
+		if !authenticated && (strings.HasSuffix(r.URL.Path, "/pty") || strings.EqualFold(r.Header.Get("Upgrade"), "websocket")) {
+			qKey := r.URL.Query().Get("admin_key")
+			if qKey == "" {
+				qKey = r.URL.Query().Get("token")
+			}
+			if qKey != "" && subtle.ConstantTimeCompare([]byte(qKey), []byte(adminPassword)) == 1 {
+				authenticated = true
+			}
+		}
+
 		if authenticated {
 			cp.resetAuthAttempt(clientIP)
 			next.ServeHTTP(w, r)
@@ -175,7 +190,6 @@ func (cp *ControlPlane) checkAuthLockout(ip string) (bool, int) {
 		}
 		return true, retryAfter
 	}
-	// Lockout expired, reset attempt count
 	attempt.failCount = 0
 	attempt.lockedUntil = time.Time{}
 	return false, 0
@@ -189,7 +203,6 @@ func (cp *ControlPlane) recordAuthFailure(ip string) {
 	attempt.mu.Lock()
 	defer attempt.mu.Unlock()
 
-	// If 15 minutes have passed since last failure, reset fail count
 	if !attempt.lastFail.IsZero() && now.Sub(attempt.lastFail) > 15*time.Minute {
 		attempt.failCount = 0
 	}
@@ -244,7 +257,6 @@ func main() {
 		}
 	}
 
-	// Admin password: only from environment variable, no command-line flag
 	adminPass := os.Getenv("FLEET_ADMIN_PASS")
 	if adminPass == "" {
 		adminPass = generateRandomPassword(16)
@@ -276,6 +288,7 @@ func main() {
 		log.Fatalf("token err: %v", err)
 	}
 
+	go startMetricsCollector(cp)
 	go startFailoverInspector(cp)
 	go startCertRenewalInspector(cp)
 	go startAuthAttemptCleaner(cp)
@@ -285,23 +298,19 @@ func main() {
 	log.Printf("Bootstrap Token: %s", bootToken)
 	log.Printf("Control Plane listening on %s", *addr)
 
-	// TLS configuration
 	tlsCertPath := *tlsCert
 	tlsKeyPath := *tlsKey
 
 	if tlsCertPath != "" && tlsKeyPath != "" {
-		// Both cert and key provided - use TLS
 		log.Println("Starting Control Plane with TLS (HTTPS)")
 		log.Println("====================================================")
 	} else if tlsCertPath != "" || tlsKeyPath != "" {
-		// Only one provided - warn and fall back to HTTP
 		log.Println("[WARNING] Only one of -tls-cert or -tls-key provided. Falling back to HTTP.")
 		log.Println("[WARNING] For production use, configure both -tls-cert and -tls-key,")
 		log.Println("[WARNING] or use Caddy/Nginx as TLS termination proxy in front of this server.")
 		log.Println("[WARNING] If using Caddy/Nginx, bind this server to 127.0.0.1 only!")
 		log.Println("====================================================")
 	} else {
-		// No TLS configured - print prominent warning
 		log.Println("====================================================")
 		log.Println("[WARNING] Running Control Plane with raw HTTP (no TLS)!")
 		log.Println("[WARNING] This is fine for development, but NOT for production!")
@@ -342,7 +351,6 @@ func main() {
 
 	handler := adminAuthMiddleware(cp, adminPass, trustProxy, mux)
 
-	// Start HTTP server in goroutine
 	go func() {
 		if tlsCertPath != "" && tlsKeyPath != "" {
 			log.Fatal(http.ListenAndServeTLS(*addr, tlsCertPath, tlsKeyPath, handler))
@@ -350,7 +358,6 @@ func main() {
 		log.Fatal(http.ListenAndServe(*addr, handler))
 	}()
 
-	// Wait for interrupt signal
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 
@@ -463,7 +470,7 @@ Type=simple
 ExecStart=/usr/local/bin/fleet-agent -server {{.ServerURL}} -bootstrap {{.Token}}
 Restart=always
 RestartSec=5
-WorkDir=/var/lib/fleet-agent
+WorkingDirectory=/var/lib/fleet-agent
 
 [Install]
 WantedBy=multi-user.target
@@ -522,9 +529,7 @@ func (cp *ControlPlane) handleNotionSync(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Helper to sync a single resource
 	syncOne := func(res *store.FreeResourceRecord, pageID string) (string, string, error) {
-		// If pageID not provided, query by name
 		if pageID == "" {
 			foundID, err := cp.notionFindPageByName(res.Name)
 			if err != nil {
@@ -535,23 +540,18 @@ func (cp *ControlPlane) handleNotionSync(w http.ResponseWriter, r *http.Request)
 
 		props := cp.notionBuildProperties(res)
 		if pageID == "" {
-			// Create new page
 			newID, err := cp.notionCreatePage(props)
 			if err != nil {
 				return "", "", err
 			}
 			return newID, "created", nil
-		} else {
-			// Update existing page
-			err := cp.notionUpdatePage(pageID, props)
-			if err != nil {
-				return "", "", err
-			}
-			return pageID, "updated", nil
 		}
+		if err := cp.notionUpdatePage(pageID, props); err != nil {
+			return "", "", err
+		}
+		return pageID, "updated", nil
 	}
 
-	// Handle "all" or single resource
 	if req.ResourceID == "all" {
 		resources, err := cp.store.ListFreeResources(nil, nil)
 		if err != nil {
@@ -563,14 +563,7 @@ func (cp *ControlPlane) handleNotionSync(w http.ResponseWriter, r *http.Request)
 		var failed []map[string]string
 
 		for _, res := range resources {
-			pageID := ""
-			if req.NotionPageID != "" {
-				// When syncing all with a specific pageID, only use it for the first match?
-				// Per spec, notion_page_id is optional and only used when syncing a single resource.
-				// For "all", we ignore it and query by name for each.
-				pageID = ""
-			}
-			id, action, err := syncOne(&res, pageID)
+			id, action, err := syncOne(&res, "")
 			if err != nil {
 				failed = append(failed, map[string]string{"name": res.Name, "error": err.Error()})
 				continue
@@ -581,7 +574,7 @@ func (cp *ControlPlane) handleNotionSync(w http.ResponseWriter, r *http.Request)
 			} else {
 				updated++
 			}
-			_ = id // suppress unused warning
+			_ = id
 		}
 
 		w.Header().Set("Content-Type", "application/json")
@@ -595,7 +588,6 @@ func (cp *ControlPlane) handleNotionSync(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Single resource
 	res, err := cp.store.GetFreeResource(req.ResourceID)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
@@ -618,10 +610,8 @@ func (cp *ControlPlane) handleNotionSync(w http.ResponseWriter, r *http.Request)
 	})
 }
 
-// Notion API helpers
-
 func (cp *ControlPlane) notionRequest(method, path string, body any) ([]byte, int, error) {
-	url := "https://api.notion.com/v1" + path
+	u := "https://api.notion.com/v1" + path
 	var bodyReader io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -631,7 +621,7 @@ func (cp *ControlPlane) notionRequest(method, path string, body any) ([]byte, in
 		bodyReader = bytes.NewReader(b)
 	}
 
-	req, err := http.NewRequest(method, url, bodyReader)
+	req, err := http.NewRequest(method, u, bodyReader)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -683,7 +673,6 @@ func (cp *ControlPlane) notionFindPageByName(name string) (string, error) {
 }
 
 func (cp *ControlPlane) notionCreatePage(props map[string]any) (string, error) {
-	// Try database_id parent first
 	body := map[string]any{
 		"parent": map[string]any{
 			"database_id": cp.notionDBID,
@@ -692,7 +681,6 @@ func (cp *ControlPlane) notionCreatePage(props map[string]any) (string, error) {
 	}
 	respBody, statusCode, err := cp.notionRequest("POST", "/pages", body)
 	if err != nil {
-		// If the error indicates we need data_source_id parent, retry
 		if statusCode == 400 && strings.Contains(err.Error(), "data_source") {
 			body["parent"] = map[string]any{
 				"type":           "data_source_id",
@@ -748,7 +736,6 @@ func (cp *ControlPlane) notionBuildProperties(res *store.FreeResourceRecord) map
 		},
 	}
 
-	// ExpiresAt: 0 means no expiry -> null
 	if res.ExpiresAt > 0 {
 		t := time.Unix(res.ExpiresAt, 0).UTC()
 		props["到期日"] = map[string]any{
@@ -762,7 +749,6 @@ func (cp *ControlPlane) notionBuildProperties(res *store.FreeResourceRecord) map
 		}
 	}
 
-	// Link: only if non-empty
 	if res.Link != "" {
 		props["链接"] = map[string]any{
 			"url": res.Link,
@@ -793,6 +779,21 @@ func (cp *ControlPlane) handleRegister(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func buildSessionHTTPClient(session *yamux.Session) (*http.Client, *http.Transport) {
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return session.Open()
+		},
+		MaxIdleConns:        8,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     60 * time.Second,
+	}
+	return &http.Client{
+		Timeout:   15 * time.Second,
+		Transport: tr,
+	}, tr
+}
+
 func (cp *ControlPlane) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	nodeID := r.Header.Get("X-Node-ID")
 	secret := r.Header.Get("X-Node-Secret")
@@ -813,36 +814,98 @@ func (cp *ControlPlane) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	client, tr := buildSessionHTTPClient(session)
 	cp.sessions.Store(nodeID, session)
+	cp.agentClients.Store(nodeID, client)
+	cp.lastOnlineState.Store(nodeID, true)
 	log.Printf("[+] Tunnel connected (reversed): %s", nodeID)
 
+	// Immediately collect first metrics snapshot & re-sync Caddy routes on connect
+	go func() {
+		_, _ = cp.pollSingleNodeMetrics(nodeID)
+		_ = cp.syncCaddyToNode(nodeID)
+	}()
+
 	<-session.CloseChan()
+	tr.CloseIdleConnections()
 	cp.sessions.CompareAndDelete(nodeID, session)
+	cp.agentClients.CompareAndDelete(nodeID, client)
 	log.Printf("[-] Tunnel disconnected: %s", nodeID)
 }
 
 func (cp *ControlPlane) newAgentClient(nodeID string) (*http.Client, error) {
+	if c, ok := cp.agentClients.Load(nodeID); ok {
+		if s, sOk := cp.sessions.Load(nodeID); sOk && !s.(*yamux.Session).IsClosed() {
+			return c.(*http.Client), nil
+		}
+	}
 	val, ok := cp.sessions.Load(nodeID)
 	if !ok {
 		return nil, io.EOF
 	}
 	session := val.(*yamux.Session)
-	return &http.Client{
-		Timeout: 15 * time.Second,
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return session.Open()
-			},
-		},
-	}, nil
+	if session.IsClosed() {
+		return nil, io.EOF
+	}
+	client, _ := buildSessionHTTPClient(session)
+	cp.agentClients.Store(nodeID, client)
+	return client, nil
+}
+
+func (cp *ControlPlane) pollSingleNodeMetrics(nodeID string) (*protocol.NodeMetrics, error) {
+	c, err := cp.newAgentClient(nodeID)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://agent/rpc/metrics", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("agent metrics status %d", resp.StatusCode)
+	}
+	var m protocol.NodeMetrics
+	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+		return nil, err
+	}
+	cp.metricsCache.Store(nodeID, m)
+	_ = cp.store.TouchNodeLastSeen(nodeID)
+	return &m, nil
+}
+
+func startMetricsCollector(cp *ControlPlane) {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+
+	for range ticker.C {
+		var wg sync.WaitGroup
+		cp.sessions.Range(func(key, value any) bool {
+			nodeID := key.(string)
+			sess := value.(*yamux.Session)
+			if sess.IsClosed() {
+				return true
+			}
+			wg.Add(1)
+			go func(id string) {
+				defer wg.Done()
+				_, _ = cp.pollSingleNodeMetrics(id)
+			}(nodeID)
+			return true
+		})
+		wg.Wait()
+	}
 }
 
 func (cp *ControlPlane) syncCaddyToNode(nodeID string) error {
-	val, ok := cp.sessions.Load(nodeID)
-	if !ok {
+	client, err := cp.newAgentClient(nodeID)
+	if err != nil {
 		return fmt.Errorf("node %s not connected", nodeID)
 	}
-	session := val.(*yamux.Session)
 
 	routes, err := cp.store.ListProxyRoutes()
 	if err != nil {
@@ -873,26 +936,31 @@ func (cp *ControlPlane) syncCaddyToNode(nodeID string) error {
 		}
 	}
 
+	if len(routeRules) == 0 {
+		return nil
+	}
+
 	payload := protocol.CaddySyncPayload{
 		Routes:       routeRules,
 		Certificates: certs,
 		DryRun:       false,
 	}
 	payloadJSON, _ := json.Marshal(payload)
-	client := &http.Client{
-		Timeout: 5 * time.Second,
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return session.Open()
-			},
-		},
-	}
 	resp, err := client.Post("http://agent/rpc/caddy/sync", "application/json", bytes.NewReader(payloadJSON))
 	if err != nil {
+		_ = cp.store.UpdateProxyRouteSyncStatusByNode(nodeID, "degraded")
 		return fmt.Errorf("failed to sync caddy to agent %s: %w", nodeID, err)
 	}
-	resp.Body.Close()
-	log.Printf("[+] Caddy sync sent to agent %s", nodeID)
+	defer resp.Body.Close()
+
+	var syncRes protocol.CaddySyncResponse
+	_ = json.NewDecoder(resp.Body).Decode(&syncRes)
+	if syncRes.Success {
+		_ = cp.store.UpdateProxyRouteSyncStatusByNode(nodeID, "synced")
+	} else {
+		_ = cp.store.UpdateProxyRouteSyncStatusByNode(nodeID, "degraded")
+	}
+	log.Printf("[+] Caddy sync sent to agent %s (success=%v)", nodeID, syncRes.Success)
 	return nil
 }
 
@@ -906,35 +974,58 @@ func (cp *ControlPlane) handleCreateToken(w http.ResponseWriter, r *http.Request
 	_ = json.NewEncoder(w).Encode(map[string]string{"bootstrap_token": tok})
 }
 
+func applyCachedMetrics(node *store.NodeRecord, m protocol.NodeMetrics) {
+	node.CPUPercent = m.CPUPercent
+	node.MemUsedMB = m.MemUsedMB
+	node.MemTotalMB = m.MemTotalMB
+	node.MemPercent = m.MemPercent
+	node.DiskUsedGB = m.DiskUsedGB
+	node.DiskTotalGB = m.DiskTotalGB
+	node.NetRxBps = m.NetRxBps
+	node.NetTxBps = m.NetTxBps
+	node.CPUTempC = m.CPUTempC
+	node.Load1 = m.Load1
+	node.UptimeSec = m.UptimeSec
+}
+
+func (cp *ControlPlane) enrichNodesWithMetrics(nodes []store.NodeRecord) []store.NodeRecord {
+	for i := range nodes {
+		if s, ok := cp.sessions.Load(nodes[i].ID); ok && !s.(*yamux.Session).IsClosed() {
+			nodes[i].Online = true
+			if cached, mOk := cp.metricsCache.Load(nodes[i].ID); mOk {
+				applyCachedMetrics(&nodes[i], cached.(protocol.NodeMetrics))
+			} else if fresh, err := cp.pollSingleNodeMetrics(nodes[i].ID); err == nil && fresh != nil {
+				applyCachedMetrics(&nodes[i], *fresh)
+			}
+		}
+	}
+	return nodes
+}
+
 func (cp *ControlPlane) handleListNodes(w http.ResponseWriter, r *http.Request) {
 	nodes, err := cp.store.ListNodes()
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	for i := range nodes {
-		if s, ok := cp.sessions.Load(nodes[i].ID); ok && !s.(*yamux.Session).IsClosed() {
-			nodes[i].Online = true
-		}
-	}
+	nodes = cp.enrichNodesWithMetrics(nodes)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(nodes)
 }
 
 func (cp *ControlPlane) handleNodeMetrics(w http.ResponseWriter, r *http.Request) {
-	c, err := cp.newAgentClient(r.PathValue("id"))
+	nodeID := r.PathValue("id")
+	m, err := cp.pollSingleNodeMetrics(nodeID)
 	if err != nil {
-		http.Error(w, "node offline", 503)
-		return
-	}
-	resp, err := c.Get("http://agent/rpc/metrics")
-	if err != nil {
+		if errors.Is(err, io.EOF) {
+			http.Error(w, "node offline", 503)
+			return
+		}
 		http.Error(w, err.Error(), 502)
 		return
 	}
-	defer resp.Body.Close()
 	w.Header().Set("Content-Type", "application/json")
-	_, _ = io.Copy(w, resp.Body)
+	_ = json.NewEncoder(w).Encode(m)
 }
 
 func (cp *ControlPlane) handleNodeExec(w http.ResponseWriter, r *http.Request) {
@@ -1093,11 +1184,7 @@ func (cp *ControlPlane) handleNodeTags(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nodes, _ := cp.store.ListNodes()
-	for i := range nodes {
-		if s, ok := cp.sessions.Load(nodes[i].ID); ok && !s.(*yamux.Session).IsClosed() {
-			nodes[i].Online = true
-		}
-	}
+	nodes = cp.enrichNodesWithMetrics(nodes)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(nodes)
 }
@@ -1110,6 +1197,77 @@ func (cp *ControlPlane) handleListStacks(w http.ResponseWriter, r *http.Request)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(stacks)
+}
+
+func nodeMatchesTargetTag(node store.NodeRecord, targetTag string) bool {
+	t := strings.TrimSpace(targetTag)
+	if t == "" || strings.EqualFold(t, "all") || t == "*" {
+		return true
+	}
+	if node.ID == t || strings.EqualFold(node.Hostname, t) {
+		return true
+	}
+	var parsedTags []string
+	if err := json.Unmarshal([]byte(node.Tags), &parsedTags); err == nil {
+		for _, tag := range parsedTags {
+			if strings.EqualFold(strings.TrimSpace(tag), t) {
+				return true
+			}
+		}
+	}
+	return strings.Contains(strings.ToLower(node.Tags), strings.ToLower(t))
+}
+
+func (cp *ControlPlane) dispatchComposeStack(stackID, name, targetTag, yamlContent string) (string, []string, []string) {
+	nodes, err := cp.store.ListNodes()
+	if err != nil {
+		return "pending", nil, []string{err.Error()}
+	}
+
+	var deployedNodes []string
+	var deployErrors []string
+
+	payload, _ := json.Marshal(protocol.ComposeDeployRequest{
+		Name:        name,
+		YAMLContent: yamlContent,
+	})
+
+	for _, n := range nodes {
+		if !nodeMatchesTargetTag(n, targetTag) {
+			continue
+		}
+		client, err := cp.newAgentClient(n.ID)
+		if err != nil {
+			continue
+		}
+		resp, err := client.Post("http://agent/rpc/compose/deploy", "application/json", bytes.NewReader(payload))
+		if err != nil {
+			deployErrors = append(deployErrors, fmt.Sprintf("%s: %v", n.Hostname, err))
+			continue
+		}
+		var deployRes protocol.ComposeDeployResponse
+		_ = json.NewDecoder(resp.Body).Decode(&deployRes)
+		resp.Body.Close()
+
+		if deployRes.Success {
+			deployedNodes = append(deployedNodes, n.ID)
+		} else {
+			errMsg := deployRes.Error
+			if errMsg == "" {
+				errMsg = deployRes.Output
+			}
+			deployErrors = append(deployErrors, fmt.Sprintf("%s: %s", n.Hostname, errMsg))
+		}
+	}
+
+	status := "pending"
+	if len(deployedNodes) > 0 && len(deployErrors) == 0 {
+		status = "deployed"
+	} else if len(deployErrors) > 0 {
+		status = "failed"
+	}
+	_ = cp.store.UpdateComposeStackStatus(stackID, status)
+	return status, deployedNodes, deployErrors
 }
 
 func (cp *ControlPlane) handleCreateStack(w http.ResponseWriter, r *http.Request) {
@@ -1127,8 +1285,14 @@ func (cp *ControlPlane) handleCreateStack(w http.ResponseWriter, r *http.Request
 		http.Error(w, err.Error(), 500)
 		return
 	}
+	status, deployedNodes, deployErrors := cp.dispatchComposeStack(id, req.Name, req.TargetTag, req.YAMLContent)
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]string{"id": id})
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"id":             id,
+		"status":         status,
+		"deployed_nodes": deployedNodes,
+		"errors":         deployErrors,
+	})
 }
 
 func (cp *ControlPlane) handleNodeKeepalive(w http.ResponseWriter, r *http.Request) {
@@ -1154,7 +1318,6 @@ func startCertRenewalInspector(cp *ControlPlane) {
 	defer ticker.Stop()
 
 	for range ticker.C {
-		// Get certificates expiring within 20 days
 		expiringCerts, err := cp.store.ListExpiringCertificates(20 * 24 * time.Hour)
 		if err != nil {
 			log.Printf("[!] Failed to list expiring certificates: %v", err)
@@ -1162,15 +1325,12 @@ func startCertRenewalInspector(cp *ControlPlane) {
 		}
 
 		for _, cert := range expiringCerts {
-			// Skip if already renewing this domain
 			if _, renewing := cp.renewingCerts.Load(cert.Domain); renewing {
 				continue
 			}
 
-			// Mark as renewing
 			cp.renewingCerts.Store(cert.Domain, true)
 
-			// Renew the certificate in background
 			go func(certRecord store.CertificateRecord) {
 				defer cp.renewingCerts.Delete(certRecord.Domain)
 
@@ -1228,9 +1388,25 @@ func (cp *ControlPlane) handleFailoverCheck() {
 		return
 	}
 	for _, node := range nodes {
+		online := false
 		if s, ok := cp.sessions.Load(node.ID); ok && !s.(*yamux.Session).IsClosed() {
+			online = true
+		}
+		prevVal, hadPrev := cp.lastOnlineState.Load(node.ID)
+		cp.lastOnlineState.Store(node.ID, online)
+
+		if !online {
+			if !hadPrev || prevVal.(bool) {
+				log.Printf("[!] Node %s (%s) detected offline, marking associated proxy routes degraded", node.ID, node.Hostname)
+				_ = cp.store.UpdateProxyRouteSyncStatusByNode(node.ID, "degraded")
+			}
 			continue
 		}
-		log.Printf("[!] Node %s detected offline in background inspector", node.ID)
+
+		// Node is online: if it just recovered, re-sync Caddy routes
+		if hadPrev && !prevVal.(bool) {
+			log.Printf("[+] Node %s (%s) recovered online, re-syncing Caddy routes", node.ID, node.Hostname)
+			_ = cp.syncCaddyToNode(node.ID)
+		}
 	}
 }

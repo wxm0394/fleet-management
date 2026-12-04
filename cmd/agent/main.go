@@ -1,4 +1,3 @@
-// test comment
 package main
 
 import (
@@ -12,8 +11,10 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,13 +28,22 @@ import (
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/shirou/gopsutil/v4/host"
+	"github.com/shirou/gopsutil/v4/load"
 	"github.com/shirou/gopsutil/v4/mem"
+	gopsnet "github.com/shirou/gopsutil/v4/net"
 )
 
 type AgentIdentity struct {
 	NodeID     string `json:"node_id"`
 	NodeSecret string `json:"node_secret"`
 }
+
+var (
+	netRateMu   sync.Mutex
+	lastNetRx   uint64
+	lastNetTx   uint64
+	lastNetTime time.Time
+)
 
 func main() {
 	srv := flag.String("server", "http://127.0.0.1:8080", "server url")
@@ -134,6 +144,61 @@ func loadOrRegister(srv, boot, state string) (*AgentIdentity, error) {
 	return id, nil
 }
 
+func sampleNetworkRateBps() (uint64, uint64) {
+	counters, err := gopsnet.IOCounters(false)
+	if err != nil || len(counters) == 0 {
+		return 0, 0
+	}
+	now := time.Now()
+	rx := counters[0].BytesRecv
+	tx := counters[0].BytesSent
+
+	netRateMu.Lock()
+	defer netRateMu.Unlock()
+
+	var rxBps, txBps uint64
+	if !lastNetTime.IsZero() {
+		elapsed := now.Sub(lastNetTime).Seconds()
+		if elapsed >= 0.2 {
+			if rx >= lastNetRx {
+				rxBps = uint64(float64(rx-lastNetRx) / elapsed)
+			}
+			if tx >= lastNetTx {
+				txBps = uint64(float64(tx-lastNetTx) / elapsed)
+			}
+		}
+	}
+	lastNetRx = rx
+	lastNetTx = tx
+	lastNetTime = now
+	return rxBps, txBps
+}
+
+func readCPUTempC() float64 {
+	paths, _ := filepath.Glob("/sys/class/hwmon/hwmon*/temp*_input")
+	if len(paths) == 0 {
+		paths, _ = filepath.Glob("/sys/class/thermal/thermal_zone*/temp")
+	}
+	var maxTemp float64
+	for _, p := range paths {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		v, err := strconv.ParseFloat(strings.TrimSpace(string(raw)), 64)
+		if err != nil || v <= 0 {
+			continue
+		}
+		if v > 1000 {
+			v = v / 1000.0
+		}
+		if v > 10 && v < 130 && v > maxTemp {
+			maxTemp = v
+		}
+	}
+	return maxTemp
+}
+
 func collectMetrics(nodeID string) protocol.NodeMetrics {
 	hn, _ := os.Hostname()
 	pct, _ := cpu.Percent(0, false)
@@ -144,9 +209,12 @@ func collectMetrics(nodeID string) protocol.NodeMetrics {
 	vm, _ := mem.VirtualMemory()
 	du, _ := disk.Usage("/")
 	up, _ := host.Uptime()
+	avg, _ := load.Avg()
+	rxBps, txBps := sampleNetworkRateBps()
+	tempC := readCPUTempC()
 
 	var mUsed, mTotal, dUsed, dTotal uint64
-	var mPct float64
+	var mPct, load1 float64
 	if vm != nil {
 		mUsed = vm.Used / 1024 / 1024
 		mTotal = vm.Total / 1024 / 1024
@@ -155,6 +223,9 @@ func collectMetrics(nodeID string) protocol.NodeMetrics {
 	if du != nil {
 		dUsed = du.Used / 1024 / 1024 / 1024
 		dTotal = du.Total / 1024 / 1024 / 1024
+	}
+	if avg != nil {
+		load1 = avg.Load1
 	}
 	return protocol.NodeMetrics{
 		NodeID:      nodeID,
@@ -167,6 +238,10 @@ func collectMetrics(nodeID string) protocol.NodeMetrics {
 		MemPercent:  mPct,
 		DiskUsedGB:  dUsed,
 		DiskTotalGB: dTotal,
+		NetRxBps:    rxBps,
+		NetTxBps:    txBps,
+		CPUTempC:    tempC,
+		Load1:       load1,
 		UptimeSec:   up,
 		Timestamp:   time.Now().Unix(),
 	}
@@ -199,6 +274,21 @@ var ptyUpgrader = websocket.Upgrader{
 	CheckOrigin: func(r *http.Request) bool { return true },
 }
 
+func parsePTYResizeMessage(msg []byte) (uint16, uint16, bool) {
+	trimmed := bytes.TrimSpace(msg)
+	if len(trimmed) < 15 || trimmed[0] != '{' || !bytes.Contains(trimmed, []byte(`"resize"`)) {
+		return 0, 0, false
+	}
+	var ctrl protocol.PTYControlMessage
+	if err := json.Unmarshal(trimmed, &ctrl); err != nil {
+		return 0, 0, false
+	}
+	if ctrl.Type != "resize" || ctrl.Cols == 0 || ctrl.Rows == 0 {
+		return 0, 0, false
+	}
+	return ctrl.Cols, ctrl.Rows, true
+}
+
 func handlePTY(w http.ResponseWriter, r *http.Request) {
 	ws, err := ptyUpgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -228,7 +318,7 @@ func handlePTY(w http.ResponseWriter, r *http.Request) {
 
 	// PTY -> WebSocket
 	go func() {
-		buf := make([]byte, 1024)
+		buf := make([]byte, 4096)
 		for {
 			n, err := ptmx.Read(buf)
 			if err != nil {
@@ -241,11 +331,15 @@ func handlePTY(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	// WebSocket -> PTY
+	// WebSocket -> PTY (supports JSON resize control frames from xterm.js FitAddon)
 	for {
 		_, msg, err := ws.ReadMessage()
 		if err != nil {
 			break
+		}
+		if cols, rows, ok := parsePTYResizeMessage(msg); ok {
+			_ = pty.Setsize(ptmx, &pty.Winsize{Cols: cols, Rows: rows})
+			continue
 		}
 		if _, err := ptmx.Write(msg); err != nil {
 			break
@@ -379,7 +473,6 @@ func buildCaddyConfig(payload protocol.CaddySyncPayload) map[string]interface{} 
 }
 
 func isValidStackName(name string) bool {
-	// Only allow alphanumeric, underscore, and hyphen characters
 	matched, _ := regexp.MatchString(`^[a-zA-Z0-9_-]+$`, name)
 	return matched
 }
@@ -470,7 +563,8 @@ func startKeepaliveLoop(ctx context.Context, targetPercent float64) {
 	if targetPercent > 95 {
 		targetPercent = 95
 	}
-	ticker := time.NewTicker(100 * time.Millisecond)
+	// Use a 500ms window to reduce /proc/stat syscall overhead by 80% compared to 100ms
+	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {
@@ -482,7 +576,7 @@ func startKeepaliveLoop(ctx context.Context, targetPercent float64) {
 			if err == nil && len(pct) > 0 {
 				currentCPU := pct[0]
 				if currentCPU < targetPercent {
-					busyDuration := time.Duration(float64(time.Millisecond*100) * ((targetPercent - currentCPU) / 100.0))
+					busyDuration := time.Duration(float64(time.Millisecond*500) * ((targetPercent - currentCPU) / 100.0))
 					start := time.Now()
 					for time.Since(start) < busyDuration {
 						_ = 1 + 1

@@ -21,15 +21,26 @@ type Store struct {
 }
 
 type NodeRecord struct {
-	ID        string `json:"id"`
-	Hostname  string `json:"hostname"`
-	OS        string `json:"os"`
-	Arch      string `json:"arch"`
-	RemoteIP  string `json:"remote_ip"`
-	Tags      string `json:"tags"`
-	CreatedAt int64  `json:"created_at"`
-	LastSeen  int64  `json:"last_seen"`
-	Online    bool   `json:"online"`
+	ID          string  `json:"id"`
+	Hostname    string  `json:"hostname"`
+	OS          string  `json:"os"`
+	Arch        string  `json:"arch"`
+	RemoteIP    string  `json:"remote_ip"`
+	Tags        string  `json:"tags"`
+	CreatedAt   int64   `json:"created_at"`
+	LastSeen    int64   `json:"last_seen"`
+	Online      bool    `json:"online"`
+	CPUPercent  float64 `json:"cpu_percent"`
+	MemUsedMB   uint64  `json:"mem_used_mb"`
+	MemTotalMB  uint64  `json:"mem_total_mb"`
+	MemPercent  float64 `json:"mem_percent"`
+	DiskUsedGB  uint64  `json:"disk_used_gb"`
+	DiskTotalGB uint64  `json:"disk_total_gb"`
+	NetRxBps    uint64  `json:"net_rx_bps"`
+	NetTxBps    uint64  `json:"net_tx_bps"`
+	CPUTempC    float64 `json:"cpu_temp_c,omitempty"`
+	Load1       float64 `json:"load_1,omitempty"`
+	UptimeSec   uint64  `json:"uptime_sec"`
 }
 
 type DNSProviderRecord struct {
@@ -88,11 +99,15 @@ func NewSQLiteStore(dbPath string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	// 开启 WAL 模式提升并发写入性能
+	// 单写连接避免 modernc.org/sqlite 多协程并发写触发 SQLITE_BUSY，同时减小 PVE SSD 写放大
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	// 开启 WAL 模式提升并发性能
 	pragmas := []string{
 		"PRAGMA journal_mode=WAL;",
 		"PRAGMA synchronous=NORMAL;",
 		"PRAGMA busy_timeout=5000;",
+		"PRAGMA wal_autocheckpoint=1000;",
 	}
 	for _, p := range pragmas {
 		if _, err := db.Exec(p); err != nil {
@@ -667,5 +682,18 @@ func (s *Store) UpdateComposeStackStatus(id string, status string) error {
 
 func (s *Store) DeleteComposeStack(id string) error {
 	_, err := s.db.Exec(`DELETE FROM compose_stacks WHERE id = ?`, id)
+	return err
+}
+
+func (s *Store) UpdateProxyRouteSyncStatusByNode(nodeID, syncStatus string) error {
+	_, err := s.db.Exec(
+		`UPDATE proxy_routes SET sync_status = ?, updated_at = ? WHERE node_id = ?`,
+		syncStatus, time.Now().Unix(), nodeID,
+	)
+	return err
+}
+
+func (s *Store) TouchNodeLastSeen(nodeID string) error {
+	_, err := s.db.Exec(`UPDATE nodes SET last_seen = ? WHERE id = ?`, time.Now().Unix(), nodeID)
 	return err
 }

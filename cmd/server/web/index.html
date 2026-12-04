@@ -139,6 +139,10 @@
                     <input id="stack-name" type="text" class="bg-gray-700 border border-gray-600 rounded w-full p-2 text-white mb-2" placeholder="my-stack">
                 </div>
                 <div>
+                    <label class="block text-sm font-medium mb-2">Target Tag / Hostname (leave blank or 'all' for all online nodes)</label>
+                    <input id="stack-tag" type="text" class="bg-gray-700 border border-gray-600 rounded w-full p-2 text-white mb-2" placeholder="all">
+                </div>
+                <div>
                     <label class="block text-sm font-medium mb-2">YAML Content</label>
                     <textarea id="stack-yaml" rows="5" class="bg-gray-800 border border-gray-600 rounded w-full p-2 text-white mb-4" style="height: 200px;"></textarea>
                 </div>
@@ -318,9 +322,16 @@
             }
 
             const statusColor = node.online ? 'bg-green-500' : 'bg-red-500';
-            const cpuColor = node.online ? 'bg-blue-600' : 'bg-gray-500';
-            const memColor = node.online ? 'bg-green-600' : 'bg-gray-500';
-            const diskColor = node.online ? 'bg-yellow-600' : 'bg-gray-500';
+            const cpuPct = node.cpu_percent ?? node.cpuPercent ?? 0;
+            const memPct = node.mem_percent ?? node.memPercent ?? 0;
+            const memUsed = node.mem_used_mb ?? node.memUsedMB ?? 0;
+            const memTotal = node.mem_total_mb ?? node.memTotalMB ?? 0;
+            const diskUsed = node.disk_used_gb ?? node.diskUsedGB ?? 0;
+            const diskTotal = Math.max(node.disk_total_gb ?? node.diskTotalGB ?? 1, 1);
+            const netRx = node.net_rx_bps ?? node.netRxBps ?? 0;
+            const netTx = node.net_tx_bps ?? node.netTxBps ?? 0;
+            const cpuTemp = node.cpu_temp_c ?? node.cpuTempC ?? 0;
+            const fmtRate = (bps) => bps >= 1048576 ? (bps / 1048576).toFixed(2) + ' MB/s' : (bps / 1024).toFixed(1) + ' KB/s';
 
             return `
                 <div class="bg-gray-800 p-4 rounded-lg shadow-lg hover:shadow-xl transition-shadow">
@@ -328,33 +339,37 @@
                         <h2 class="text-lg font-bold truncate" title="${node.hostname}">${node.hostname}</h2>
                         <span class="text-xs text-gray-500 truncate" title="${node.id}">${node.id.substring(0, 8)}...</span>
                     </div>
-                    <div class="text-sm text-gray-400 mb-2">
-                        ${node.os}/${node.arch}
+                    <div class="text-sm text-gray-400 mb-2 flex justify-between">
+                        <span>${node.os}/${node.arch}</span>
+                        ${cpuTemp > 0 ? `<span class="text-xs text-amber-400 font-mono">${cpuTemp.toFixed(1)}°C</span>` : ''}
                     </div>
-                    <div class="flex items-center mb-2">
-                        <span class="inline-block w-2 h-2 rounded-full mr-2 ${statusColor}"></span>
-                        <span class="text-sm">${node.online ? 'Online' : 'Offline'}</span>
+                    <div class="flex items-center justify-between mb-2">
+                        <div class="flex items-center">
+                            <span class="inline-block w-2 h-2 rounded-full mr-2 ${statusColor}"></span>
+                            <span class="text-sm">${node.online ? 'Online' : 'Offline'}</span>
+                        </div>
+                        <span class="text-xs text-gray-400 font-mono metric-value">↓ ${fmtRate(netRx)} · ↑ ${fmtRate(netTx)}</span>
                     </div>
                     <div class="mb-3">
                         <div class="text-xs text-gray-400 mb-1">CPU</div>
                         <div class="w-full bg-gray-700 rounded-full h-2">
-                            <div class="bg-blue-600 h-2 rounded-full transition-width" style="width: ${Math.min(node.cpuPercent ?? 0, 100)}%"></div>
+                            <div class="bg-blue-600 h-2 rounded-full transition-width" style="width: ${Math.min(cpuPct, 100)}%"></div>
                         </div>
-                        <span class="text-xs text-gray-300 metric-value">${(node.cpuPercent ?? 0).toFixed(1)}%</span>
+                        <span class="text-xs text-gray-300 metric-value">${Number(cpuPct).toFixed(1)}%</span>
                     </div>
                     <div class="mb-3">
                         <div class="text-xs text-gray-400 mb-1">Mem</div>
                         <div class="w-full bg-gray-700 rounded-full h-2">
-                            <div class="bg-green-600 h-2 rounded-full transition-width" style="width: ${Math.min(node.memPercent ?? 0, 100)}%"></div>
+                            <div class="bg-green-600 h-2 rounded-full transition-width" style="width: ${Math.min(memPct, 100)}%"></div>
                         </div>
-                        <span class="text-xs text-gray-300 metric-value">${(node.memUsedMB ?? 0)}MB / ${(node.memTotalMB ?? 0)}MB</span>
+                        <span class="text-xs text-gray-300 metric-value">${memUsed}MB / ${memTotal}MB</span>
                     </div>
                     <div class="mb-3">
                         <div class="text-xs text-gray-400 mb-1">Disk</div>
                         <div class="w-full bg-gray-700 rounded-full h-2">
-                            <div class="bg-yellow-600 h-2 rounded-full transition-width" style="width: ${Math.min((node.diskUsedGB ?? 0) / (node.diskTotalGB ?? 1) * 100, 100)}%"></div>
+                            <div class="bg-yellow-600 h-2 rounded-full transition-width" style="width: ${Math.min((diskUsed / diskTotal) * 100, 100)}%"></div>
                         </div>
-                        <span class="text-xs text-gray-300 metric-value">${node.diskUsedGB ?? 0}GB / ${node.diskTotalGB ?? 1}GB</span>
+                        <span class="text-xs text-gray-300 metric-value">${diskUsed}GB / ${diskTotal}GB</span>
                     </div>
                     <div class="mb-3">
                         <div class="text-xs text-gray-400 mb-1">Tags</div>
@@ -368,33 +383,13 @@
             `;
         };
 
-        // Fetch nodes and update UI
+        // Fetch nodes and update UI (metrics are aggregated in a single GET /api/v1/nodes response)
         async function fetchNodes() {
             try {
                 const response = await apiFetch('/api/v1/nodes');
                 if (!response.ok) return;
                 const nodes = await response.json();
-                nodesContainer.innerHTML = '';
-
-                for (const node of nodes) {
-                    if (node.online) {
-                        try {
-                            const metricsResponse = await apiFetch(`/api/v1/nodes/${node.id}/metrics`);
-                            if (metricsResponse.ok) {
-                                const metrics = await metricsResponse.json();
-                                node.cpuPercent = metrics.cpuPercent ?? node.cpuPercent;
-                                node.memPercent = metrics.memPercent ?? node.memPercent;
-                                node.diskUsedGB = metrics.diskUsedGB ?? node.diskUsedGB;
-                                node.diskTotalGB = metrics.diskTotalGB ?? node.diskTotalGB;
-                                node.memUsedMB = metrics.memUsedMB ?? node.memUsedMB;
-                                node.memTotalMB = metrics.memTotalMB ?? node.memTotalMB;
-                            }
-                        } catch (e) {
-                            console.warn('Failed to fetch metrics for node:', node.id, e);
-                        }
-                    }
-                    nodesContainer.innerHTML += nodeTemplate(node);
-                }
+                nodesContainer.innerHTML = (nodes || []).map(node => nodeTemplate(node)).join('');
             } catch (error) {
                 console.error('Error fetching nodes:', error);
             }
@@ -524,13 +519,17 @@
                 });
             }
 
-            // Connect to WebSocket with token or admin key if applicable
+            // Connect to WebSocket with admin_key query parameter & resize frame
             const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
             const host = window.location.host;
-            socket = new WebSocket(`${protocol}//${host}/api/v1/nodes/${nodeId}/pty`);
+            const key = getAdminKey() || '';
+            socket = new WebSocket(`${protocol}//${host}/api/v1/nodes/${nodeId}/pty?admin_key=${encodeURIComponent(key)}`);
 
             socket.onopen = () => {
                 terminal.write('\r\nConnected to node terminal\r\n');
+                if (terminal.cols && terminal.rows) {
+                    socket.send(JSON.stringify({ type: 'resize', cols: terminal.cols, rows: terminal.rows }));
+                }
             };
 
             socket.onmessage = (event) => {
@@ -591,9 +590,30 @@
             });
         }
 
-        // Initial load
+        // Wire Docker Compose Stack deploy button
+        document.getElementById('stack-deploy-btn')?.addEventListener('click', async () => {
+            const name = document.getElementById('stack-name')?.value?.trim();
+            const targetTag = document.getElementById('stack-tag')?.value?.trim() || 'all';
+            const yamlContent = document.getElementById('stack-yaml')?.value || '';
+            if (!name || !yamlContent) return;
+            await apiFetch('/api/v1/stacks', {
+                method: 'POST',
+                body: JSON.stringify({ name, target_tag: targetTag, yaml_content: yamlContent })
+            });
+            document.getElementById('stacks-modal').classList.add('hidden');
+        });
+
+        async function fetchProxyRoutes() {
+            await apiFetch('/api/v1/routes');
+        }
+
+        async function fetchComposeStacks() {
+            await apiFetch('/api/v1/stacks');
+        }
+
+        // Initial load (5s interval since server aggregates metrics every 10s)
         fetchNodes();
-        setInterval(fetchNodes, 3000);
+        setInterval(fetchNodes, 5000);
     </script>
 </body>
 </html>

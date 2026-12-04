@@ -23,8 +23,18 @@ type NodeMetrics struct {
 	MemPercent  float64 `json:"mem_percent"`
 	DiskUsedGB  uint64  `json:"disk_used_gb"`
 	DiskTotalGB uint64  `json:"disk_total_gb"`
+	NetRxBps    uint64  `json:"net_rx_bps"`
+	NetTxBps    uint64  `json:"net_tx_bps"`
+	CPUTempC    float64 `json:"cpu_temp_c,omitempty"`
+	Load1       float64 `json:"load_1,omitempty"`
 	UptimeSec   uint64  `json:"uptime_sec"`
 	Timestamp   int64   `json:"timestamp"`
+}
+
+type PTYControlMessage struct {
+	Type string `json:"type"`
+	Cols uint16 `json:"cols"`
+	Rows uint16 `json:"rows"`
 }
 
 type ExecRequest struct {
