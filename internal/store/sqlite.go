@@ -221,7 +221,7 @@ func (s *Store) CreateFreeResource(name, category, status string, expiresAt *tim
 }
 
 func (s *Store) GetFreeResource(id string) (*FreeResourceRecord, error) {
-	row := s.db.QueryRow(`SELECT id, name, category, status, expires_at, quota, note, link, created_at, updated_at FROM free_resources WHERE id = ?`, id)
+	row := s.db.QueryRow(`SELECT id, name, category, status, COALESCE(expires_at, 0), COALESCE(quota, ''), COALESCE(note, ''), COALESCE(link, ''), created_at, updated_at FROM free_resources WHERE id = ?`, id)
 	var r FreeResourceRecord
 	err := row.Scan(&r.ID, &r.Name, &r.Category, &r.Status, &r.ExpiresAt, &r.Quota, &r.Note, &r.Link, &r.CreatedAt, &r.UpdatedAt)
 	if err != nil {
@@ -231,7 +231,7 @@ func (s *Store) GetFreeResource(id string) (*FreeResourceRecord, error) {
 }
 
 func (s *Store) ListFreeResources(category, status *string) ([]FreeResourceRecord, error) {
-	query := `SELECT id, name, category, status, expires_at, quota, note, link, created_at, updated_at FROM free_resources`
+	query := `SELECT id, name, category, status, COALESCE(expires_at, 0), COALESCE(quota, ''), COALESCE(note, ''), COALESCE(link, ''), created_at, updated_at FROM free_resources`
 	args := []interface{}{}
 	if category != nil {
 		query += ` WHERE category = ?`
@@ -580,7 +580,7 @@ func (s *Store) CreateProxyRoute(nodeID, domain, upstream string, certID *string
 }
 
 func (s *Store) GetProxyRoute(id string) (*ProxyRouteRecord, error) {
-	row := s.db.QueryRow(`SELECT id, node_id, domain, upstream, cert_id, sync_status, updated_at FROM proxy_routes WHERE id = ?`, id)
+	row := s.db.QueryRow(`SELECT id, node_id, domain, upstream, COALESCE(cert_id, ''), COALESCE(sync_status, 'pending'), updated_at FROM proxy_routes WHERE id = ?`, id)
 	var r ProxyRouteRecord
 	err := row.Scan(&r.ID, &r.NodeID, &r.Domain, &r.Upstream, &r.CertID, &r.SyncStatus, &r.UpdatedAt)
 	if err != nil {
@@ -590,7 +590,7 @@ func (s *Store) GetProxyRoute(id string) (*ProxyRouteRecord, error) {
 }
 
 func (s *Store) ListProxyRoutes() ([]ProxyRouteRecord, error) {
-	rows, err := s.db.Query(`SELECT id, node_id, domain, upstream, cert_id, sync_status, updated_at FROM proxy_routes ORDER BY updated_at DESC`)
+	rows, err := s.db.Query(`SELECT id, node_id, domain, upstream, COALESCE(cert_id, ''), COALESCE(sync_status, 'pending'), updated_at FROM proxy_routes ORDER BY updated_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -648,7 +648,7 @@ func (s *Store) CreateComposeStack(name, targetTag, yamlContent string) (string,
 }
 
 func (s *Store) GetComposeStack(id string) (*ComposeStackRecord, error) {
-	row := s.db.QueryRow(`SELECT id, name, target_tag, yaml_content, status, updated_at FROM compose_stacks WHERE id = ?`, id)
+	row := s.db.QueryRow(`SELECT id, name, COALESCE(target_tag, ''), COALESCE(yaml_content, ''), COALESCE(status, 'pending'), updated_at FROM compose_stacks WHERE id = ?`, id)
 	var r ComposeStackRecord
 	err := row.Scan(&r.ID, &r.Name, &r.TargetTag, &r.YAMLContent, &r.Status, &r.UpdatedAt)
 	if err != nil {
@@ -658,7 +658,7 @@ func (s *Store) GetComposeStack(id string) (*ComposeStackRecord, error) {
 }
 
 func (s *Store) ListComposeStacks() ([]ComposeStackRecord, error) {
-	rows, err := s.db.Query(`SELECT id, name, target_tag, yaml_content, status, updated_at FROM compose_stacks ORDER BY updated_at DESC`)
+	rows, err := s.db.Query(`SELECT id, name, COALESCE(target_tag, ''), COALESCE(yaml_content, ''), COALESCE(status, 'pending'), updated_at FROM compose_stacks ORDER BY updated_at DESC`)
 	if err != nil {
 		return nil, err
 	}
