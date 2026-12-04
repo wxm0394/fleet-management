@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"fleet-panel/internal/acme"
+	"fleet-panel/internal/pve"
 	"fleet-panel/internal/store"
 	"fleet-panel/pkg/protocol"
 	"fleet-panel/pkg/tunnel"
@@ -45,16 +46,17 @@ var upgrader = websocket.Upgrader{
 }
 
 type ControlPlane struct {
-	store           *store.Store
-	issuer          acme.Issuer
-	renewingCerts   sync.Map
-	sessions        sync.Map // key: nodeID (string), value: *yamux.Session
-	agentClients    sync.Map // key: nodeID (string), value: *http.Client (reused per session)
-	metricsCache    sync.Map // key: nodeID (string), value: protocol.NodeMetrics
-	lastOnlineState sync.Map // key: nodeID (string), value: bool
-	authAttempts    sync.Map // key: client IP (string), value: *authAttempt
-	notionAPIKey    string
-	notionDBID      string
+	store            *store.Store
+	issuer           acme.Issuer
+	renewingCerts    sync.Map
+	sessions         sync.Map // key: nodeID (string), value: *yamux.Session
+	agentClients     sync.Map // key: nodeID (string), value: *http.Client (reused per session)
+	metricsCache     sync.Map // key: nodeID (string), value: protocol.NodeMetrics
+	lastHistoryWrite sync.Map // key: nodeID (string), value: int64 (unix timestamp)
+	lastOnlineState  sync.Map // key: nodeID (string), value: bool
+	authAttempts     sync.Map // key: client IP (string), value: *authAttempt
+	notionAPIKey     string
+	notionDBID       string
 }
 
 type authAttempt struct {
@@ -338,6 +340,10 @@ func main() {
 	mux.HandleFunc("POST /api/v1/tokens", cp.handleCreateToken)
 	mux.HandleFunc("GET /api/v1/nodes", cp.handleListNodes)
 	mux.HandleFunc("GET /api/v1/nodes/{id}/metrics", cp.handleNodeMetrics)
+	mux.HandleFunc("GET /api/v1/nodes/{id}/history", cp.handleNodeHistory)
+	mux.HandleFunc("GET /api/v1/pve/overview", cp.handlePVEOverview)
+	mux.HandleFunc("POST /api/v1/pve/config", cp.handlePVEConfig)
+	mux.HandleFunc("POST /api/v1/pve/guests/{node}/{type}/{vmid}/action", cp.handlePVEGuestAction)
 	mux.HandleFunc("POST /api/v1/nodes/{id}/exec", cp.handleNodeExec)
 	mux.HandleFunc("GET /api/v1/nodes/{id}/pty", cp.handleNodePTY)
 	mux.HandleFunc("/api/v1/dns-providers", cp.handleDNSProviders)
@@ -876,6 +882,21 @@ func (cp *ControlPlane) pollSingleNodeMetrics(nodeID string) (*protocol.NodeMetr
 	}
 	cp.metricsCache.Store(nodeID, m)
 	_ = cp.store.TouchNodeLastSeen(nodeID)
+
+	nowUnix := time.Now().Unix()
+	if m.Timestamp > 0 {
+		nowUnix = m.Timestamp
+	}
+	shouldRecord := true
+	if prevVal, ok := cp.lastHistoryWrite.Load(nodeID); ok {
+		if nowUnix-prevVal.(int64) < 60 {
+			shouldRecord = false
+		}
+	}
+	if shouldRecord {
+		cp.lastHistoryWrite.Store(nodeID, nowUnix)
+		_ = cp.store.RecordNodeMetricsSample(nodeID, m.CPUPercent, m.MemPercent, m.MemUsedMB, m.NetRxBps, m.NetTxBps, m.CPUTempC, nowUnix)
+	}
 	return &m, nil
 }
 
@@ -899,6 +920,7 @@ func startMetricsCollector(cp *ControlPlane) {
 			return true
 		})
 		wg.Wait()
+		_ = cp.store.PruneMetricsHistoryBefore(time.Now().Add(-24 * time.Hour).Unix())
 	}
 }
 
@@ -990,6 +1012,7 @@ func applyCachedMetrics(node *store.NodeRecord, m protocol.NodeMetrics) {
 }
 
 func (cp *ControlPlane) enrichNodesWithMetrics(nodes []store.NodeRecord) []store.NodeRecord {
+	since24h := time.Now().Add(-24 * time.Hour).Unix()
 	for i := range nodes {
 		if s, ok := cp.sessions.Load(nodes[i].ID); ok && !s.(*yamux.Session).IsClosed() {
 			nodes[i].Online = true
@@ -998,6 +1021,9 @@ func (cp *ControlPlane) enrichNodesWithMetrics(nodes []store.NodeRecord) []store
 			} else if fresh, err := cp.pollSingleNodeMetrics(nodes[i].ID); err == nil && fresh != nil {
 				applyCachedMetrics(&nodes[i], *fresh)
 			}
+		}
+		if hist, err := cp.store.GetNodeMetricsHistory(nodes[i].ID, since24h, 36); err == nil && len(hist) > 0 {
+			nodes[i].History = hist
 		}
 	}
 	return nodes
@@ -1410,4 +1436,182 @@ func (cp *ControlPlane) handleFailoverCheck() {
 			_ = cp.syncCaddyToNode(node.ID)
 		}
 	}
+}
+
+func (cp *ControlPlane) handleNodeHistory(w http.ResponseWriter, r *http.Request) {
+	nodeID := r.PathValue("id")
+	hours := 24
+	if hStr := r.URL.Query().Get("hours"); hStr != "" {
+		if v, err := strconv.Atoi(hStr); err == nil && v > 0 && v <= 168 {
+			hours = v
+		}
+	}
+	points := 48
+	if pStr := r.URL.Query().Get("points"); pStr != "" {
+		if v, err := strconv.Atoi(pStr); err == nil && v > 0 && v <= 240 {
+			points = v
+		}
+	}
+	since := time.Now().Add(-time.Duration(hours) * time.Hour).Unix()
+	history, err := cp.store.GetNodeMetricsHistory(nodeID, since, points)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"node_id": nodeID,
+		"hours":   hours,
+		"points":  history,
+	})
+}
+
+func (cp *ControlPlane) resolvePVEConfig() pve.Config {
+	if rec, err := cp.store.GetPVEConfig(); err == nil && rec != nil && rec.APIURL != "" && rec.APIToken != "" {
+		return pve.Config{
+			Name:        rec.Name,
+			APIURL:      rec.APIURL,
+			APIToken:    rec.APIToken,
+			TokenMasked: pve.MaskAPIToken(rec.APIToken),
+			InsecureTLS: rec.InsecureTLS,
+			Configured:  true,
+		}
+	}
+	envURL := strings.TrimSpace(os.Getenv("PVE_API_URL"))
+	envToken := strings.TrimSpace(os.Getenv("PVE_API_TOKEN"))
+	insec := true
+	if envInsec := os.Getenv("PVE_INSECURE_TLS"); envInsec != "" {
+		if b, err := strconv.ParseBool(envInsec); err == nil {
+			insec = b
+		}
+	}
+	if envURL != "" && envToken != "" {
+		return pve.Config{
+			Name:        "Home PVE Host",
+			APIURL:      envURL,
+			APIToken:    envToken,
+			TokenMasked: pve.MaskAPIToken(envToken),
+			InsecureTLS: insec,
+			Configured:  true,
+		}
+	}
+	return pve.Config{
+		Name:        "家里 PVE 主机 (AMD 5700G 16GB)",
+		APIURL:      "https://127.0.0.1:8006",
+		InsecureTLS: true,
+		Configured:  false,
+	}
+}
+
+func (cp *ControlPlane) handlePVEOverview(w http.ResponseWriter, r *http.Request) {
+	cfg := cp.resolvePVEConfig()
+	res := pve.OverviewResponse{
+		Configured:  cfg.Configured,
+		APIURL:      cfg.APIURL,
+		TokenMasked: cfg.TokenMasked,
+		InsecureTLS: cfg.InsecureTLS,
+		Hosts:       []pve.HostSummary{},
+		Guests:      []pve.GuestResource{},
+		CheckedAt:   time.Now().Unix(),
+	}
+
+	if !cfg.Configured {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(res)
+		return
+	}
+
+	client, err := pve.NewClient(cfg.APIURL, cfg.APIToken, cfg.InsecureTLS)
+	if err != nil {
+		res.Error = err.Error()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(res)
+		return
+	}
+
+	hosts, guests, err := client.FetchOverview(r.Context())
+	if err != nil {
+		res.Error = err.Error()
+	} else {
+		res.Hosts = hosts
+		res.Guests = guests
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(res)
+}
+
+func (cp *ControlPlane) handlePVEConfig(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name        string `json:"name"`
+		APIURL      string `json:"api_url"`
+		APIToken    string `json:"api_token"`
+		InsecureTLS *bool  `json:"insecure_tls"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = "家里 PVE 主机 (AMD 5700G 16GB)"
+	}
+	insec := true
+	if req.InsecureTLS != nil {
+		insec = *req.InsecureTLS
+	}
+	if err := cp.store.SavePVEConfig(name, pve.NormalizeBaseURL(req.APIURL), strings.TrimSpace(req.APIToken), insec); err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	cfg := cp.resolvePVEConfig()
+	cfg.APIToken = ""
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(cfg)
+}
+
+func (cp *ControlPlane) handlePVEGuestAction(w http.ResponseWriter, r *http.Request) {
+	node := r.PathValue("node")
+	guestType := r.PathValue("type")
+	vmid, err := strconv.Atoi(r.PathValue("vmid"))
+	if err != nil || vmid <= 0 {
+		http.Error(w, "invalid vmid", 400)
+		return
+	}
+
+	var req struct {
+		Action   string `json:"action"`
+		SnapName string `json:"snap_name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+
+	cfg := cp.resolvePVEConfig()
+	if !cfg.Configured {
+		http.Error(w, "PVE API not configured", 503)
+		return
+	}
+	client, err := pve.NewClient(cfg.APIURL, cfg.APIToken, cfg.InsecureTLS)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+
+	upid, err := client.GuestAction(r.Context(), node, guestType, vmid, req.Action, req.SnapName)
+	if err != nil {
+		http.Error(w, err.Error(), 502)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"success": true,
+		"node":    node,
+		"type":    guestType,
+		"vmid":    vmid,
+		"action":  req.Action,
+		"upid":    upid,
+	})
 }

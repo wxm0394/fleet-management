@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -21,26 +22,46 @@ type Store struct {
 }
 
 type NodeRecord struct {
-	ID          string  `json:"id"`
-	Hostname    string  `json:"hostname"`
-	OS          string  `json:"os"`
-	Arch        string  `json:"arch"`
-	RemoteIP    string  `json:"remote_ip"`
-	Tags        string  `json:"tags"`
-	CreatedAt   int64   `json:"created_at"`
-	LastSeen    int64   `json:"last_seen"`
-	Online      bool    `json:"online"`
-	CPUPercent  float64 `json:"cpu_percent"`
-	MemUsedMB   uint64  `json:"mem_used_mb"`
-	MemTotalMB  uint64  `json:"mem_total_mb"`
-	MemPercent  float64 `json:"mem_percent"`
-	DiskUsedGB  uint64  `json:"disk_used_gb"`
-	DiskTotalGB uint64  `json:"disk_total_gb"`
-	NetRxBps    uint64  `json:"net_rx_bps"`
-	NetTxBps    uint64  `json:"net_tx_bps"`
-	CPUTempC    float64 `json:"cpu_temp_c,omitempty"`
-	Load1       float64 `json:"load_1,omitempty"`
-	UptimeSec   uint64  `json:"uptime_sec"`
+	ID          string                `json:"id"`
+	Hostname    string                `json:"hostname"`
+	OS          string                `json:"os"`
+	Arch        string                `json:"arch"`
+	RemoteIP    string                `json:"remote_ip"`
+	Tags        string                `json:"tags"`
+	CreatedAt   int64                 `json:"created_at"`
+	LastSeen    int64                 `json:"last_seen"`
+	Online      bool                  `json:"online"`
+	CPUPercent  float64               `json:"cpu_percent"`
+	MemUsedMB   uint64                `json:"mem_used_mb"`
+	MemTotalMB  uint64                `json:"mem_total_mb"`
+	MemPercent  float64               `json:"mem_percent"`
+	DiskUsedGB  uint64                `json:"disk_used_gb"`
+	DiskTotalGB uint64                `json:"disk_total_gb"`
+	NetRxBps    uint64                `json:"net_rx_bps"`
+	NetTxBps    uint64                `json:"net_tx_bps"`
+	CPUTempC    float64               `json:"cpu_temp_c,omitempty"`
+	Load1       float64               `json:"load_1,omitempty"`
+	UptimeSec   uint64                `json:"uptime_sec"`
+	History     []MetricsHistoryPoint `json:"history,omitempty"`
+}
+
+type MetricsHistoryPoint struct {
+	CPUPercent float64 `json:"cpu_percent"`
+	MemPercent float64 `json:"mem_percent"`
+	MemUsedMB  uint64  `json:"mem_used_mb"`
+	NetRxBps   uint64  `json:"net_rx_bps"`
+	NetTxBps   uint64  `json:"net_tx_bps"`
+	CPUTempC   float64 `json:"cpu_temp_c,omitempty"`
+	Timestamp  int64   `json:"timestamp"`
+}
+
+type PVEConfigRecord struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	APIURL      string `json:"api_url"`
+	APIToken    string `json:"api_token"`
+	InsecureTLS bool   `json:"insecure_tls"`
+	UpdatedAt   int64  `json:"updated_at"`
 }
 
 type DNSProviderRecord struct {
@@ -185,6 +206,29 @@ func NewSQLiteStore(dbPath string) (*Store, error) {
 		note TEXT,
 		link TEXT,
 		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL
+	) WITHOUT ROWID;
+
+	CREATE TABLE IF NOT EXISTS node_metrics_history (
+		id TEXT PRIMARY KEY NOT NULL,
+		node_id TEXT NOT NULL,
+		cpu_percent REAL NOT NULL,
+		mem_percent REAL NOT NULL,
+		mem_used_mb INTEGER NOT NULL,
+		net_rx_bps INTEGER NOT NULL,
+		net_tx_bps INTEGER NOT NULL,
+		cpu_temp_c REAL DEFAULT 0,
+		timestamp INTEGER NOT NULL
+	) WITHOUT ROWID;
+
+	CREATE INDEX IF NOT EXISTS idx_metrics_history_node_ts ON node_metrics_history(node_id, timestamp);
+
+	CREATE TABLE IF NOT EXISTS pve_configs (
+		id TEXT PRIMARY KEY NOT NULL,
+		name TEXT NOT NULL,
+		api_url TEXT NOT NULL,
+		encrypted_token TEXT NOT NULL,
+		insecure_tls INTEGER DEFAULT 1,
 		updated_at INTEGER NOT NULL
 	) WITHOUT ROWID;
 	`
@@ -696,4 +740,148 @@ func (s *Store) UpdateProxyRouteSyncStatusByNode(nodeID, syncStatus string) erro
 func (s *Store) TouchNodeLastSeen(nodeID string) error {
 	_, err := s.db.Exec(`UPDATE nodes SET last_seen = ? WHERE id = ?`, time.Now().Unix(), nodeID)
 	return err
+}
+
+// RecordNodeMetricsSample inserts a UUIDv7 time-series sample into node_metrics_history.
+func (s *Store) RecordNodeMetricsSample(nodeID string, cpuPct, memPct float64, memUsedMB, netRxBps, netTxBps uint64, cpuTempC float64, ts int64) error {
+	id, err := uuid.NewV7()
+	if err != nil {
+		return err
+	}
+	if ts <= 0 {
+		ts = time.Now().Unix()
+	}
+	_, err = s.db.Exec(
+		`INSERT INTO node_metrics_history (id, node_id, cpu_percent, mem_percent, mem_used_mb, net_rx_bps, net_tx_bps, cpu_temp_c, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id.String(), nodeID, cpuPct, memPct, memUsedMB, netRxBps, netTxBps, cpuTempC, ts,
+	)
+	return err
+}
+
+// PruneMetricsHistoryBefore removes samples older than cutoffUnix (e.g. 24h rolling window).
+func (s *Store) PruneMetricsHistoryBefore(cutoffUnix int64) error {
+	_, err := s.db.Exec(`DELETE FROM node_metrics_history WHERE timestamp < ?`, cutoffUnix)
+	return err
+}
+
+// GetNodeMetricsHistory returns time-ordered samples for nodeID since sinceUnix, downsampling evenly if len > maxPoints.
+func (s *Store) GetNodeMetricsHistory(nodeID string, sinceUnix int64, maxPoints int) ([]MetricsHistoryPoint, error) {
+	if maxPoints <= 0 {
+		maxPoints = 48
+	}
+	rows, err := s.db.Query(
+		`SELECT cpu_percent, mem_percent, mem_used_mb, net_rx_bps, net_tx_bps, cpu_temp_c, timestamp
+		 FROM node_metrics_history
+		 WHERE node_id = ? AND timestamp >= ?
+		 ORDER BY timestamp ASC`,
+		nodeID, sinceUnix,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var raw []MetricsHistoryPoint
+	for rows.Next() {
+		var pt MetricsHistoryPoint
+		if err := rows.Scan(&pt.CPUPercent, &pt.MemPercent, &pt.MemUsedMB, &pt.NetRxBps, &pt.NetTxBps, &pt.CPUTempC, &pt.Timestamp); err != nil {
+			return nil, err
+		}
+		raw = append(raw, pt)
+	}
+	if len(raw) <= maxPoints {
+		return raw, nil
+	}
+
+	out := make([]MetricsHistoryPoint, 0, maxPoints)
+	bucketSize := float64(len(raw)) / float64(maxPoints)
+	for i := 0; i < maxPoints; i++ {
+		start := int(float64(i) * bucketSize)
+		end := int(float64(i+1) * bucketSize)
+		if end <= start {
+			end = start + 1
+		}
+		if end > len(raw) {
+			end = len(raw)
+		}
+		slice := raw[start:end]
+		var sumCPU, sumMem, maxTemp float64
+		var sumMemMB, sumRx, sumTx uint64
+		for _, p := range slice {
+			sumCPU += p.CPUPercent
+			sumMem += p.MemPercent
+			sumMemMB += p.MemUsedMB
+			sumRx += p.NetRxBps
+			sumTx += p.NetTxBps
+			if p.CPUTempC > maxTemp {
+				maxTemp = p.CPUTempC
+			}
+		}
+		n := float64(len(slice))
+		un := uint64(len(slice))
+		out = append(out, MetricsHistoryPoint{
+			CPUPercent: sumCPU / n,
+			MemPercent: sumMem / n,
+			MemUsedMB:  sumMemMB / un,
+			NetRxBps:   sumRx / un,
+			NetTxBps:   sumTx / un,
+			CPUTempC:   maxTemp,
+			Timestamp:  slice[len(slice)-1].Timestamp,
+		})
+	}
+	return out, nil
+}
+
+// SavePVEConfig stores or updates the default Proxmox VE connection config with AES-256-GCM encrypted API token.
+func (s *Store) SavePVEConfig(name, apiURL, apiToken string, insecureTLS bool) error {
+	existing, _ := s.GetPVEConfig()
+	tokenToStore := apiToken
+	if (tokenToStore == "" || strings.Contains(tokenToStore, "...")) && existing != nil {
+		tokenToStore = existing.APIToken
+	}
+	encToken, err := EncryptCredentials(tokenToStore)
+	if err != nil {
+		return err
+	}
+	insecInt := 0
+	if insecureTLS {
+		insecInt = 1
+	}
+	now := time.Now().Unix()
+
+	if existing != nil {
+		_, err = s.db.Exec(
+			`UPDATE pve_configs SET name = ?, api_url = ?, encrypted_token = ?, insecure_tls = ?, updated_at = ? WHERE id = ?`,
+			name, apiURL, encToken, insecInt, now, existing.ID,
+		)
+		return err
+	}
+
+	id, err := uuid.NewV7()
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(
+		`INSERT INTO pve_configs (id, name, api_url, encrypted_token, insecure_tls, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		id.String(), name, apiURL, encToken, insecInt, now,
+	)
+	return err
+}
+
+func (s *Store) GetPVEConfig() (*PVEConfigRecord, error) {
+	row := s.db.QueryRow(`SELECT id, name, api_url, encrypted_token, insecure_tls, updated_at FROM pve_configs ORDER BY updated_at DESC LIMIT 1`)
+	var r PVEConfigRecord
+	var enc string
+	var insecInt int
+	if err := row.Scan(&r.ID, &r.Name, &r.APIURL, &enc, &insecInt, &r.UpdatedAt); err != nil {
+		return nil, err
+	}
+	dec, err := DecryptCredentials(enc)
+	if err == nil {
+		r.APIToken = dec
+	} else {
+		r.APIToken = enc
+	}
+	r.InsecureTLS = insecInt != 0
+	return &r, nil
 }
