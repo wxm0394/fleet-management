@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"io"
+	"strings"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -107,5 +108,31 @@ func TestSQLiteHotBackupAndFreeResourcesLiveProbe(t *testing.T) {
 	}
 	if foundLocal == nil || !foundLocal.Reachable || foundLocal.HTTPStatus != 200 || foundLocal.RemainingDays == nil || *foundLocal.RemainingDays < 6 {
 		t.Fatalf("expected Local Test GPU reachable with >=6 remaining days, got %+v", foundLocal)
+	}
+}
+
+func TestModalCloseHotkeysAndFreeResourcesScrollbarUI(t *testing.T) {
+	rawHTML, err := webFS.ReadFile("web/index.html")
+	if err != nil {
+		t.Fatalf("failed to read embedded web/index.html: %v", err)
+	}
+	html := string(rawHTML)
+
+	requiredMarkers := []string{
+		"data-modal-close",
+		"e.key === 'Escape'",
+		"closeAllModals()",
+		"modal-backdrop",
+		"free-resources-scroll",
+		"overflow-y-scroll",
+		"custom-scrollbar",
+		"scroll-resources-top",
+		"scroll-resources-bottom",
+		"✕ Close (Esc)",
+	}
+	for _, marker := range requiredMarkers {
+		if !strings.Contains(html, marker) {
+			t.Fatalf("expected embedded web/index.html to contain %q", marker)
+		}
 	}
 }
