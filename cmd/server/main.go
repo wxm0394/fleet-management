@@ -61,6 +61,7 @@ type ControlPlane struct {
 	authAttempts     sync.Map // key: client IP (string), value: *authAttempt
 	notionAPIKey     string
 	notionDBID       string
+	notionBaseURL    string
 }
 
 type authAttempt struct {
@@ -334,7 +335,7 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
-	mux.Handle("/", http.FileServer(http.FS(subFS)))
+	mux.Handle("/", liveOrEmbeddedWebHandler(subFS))
 	mux.HandleFunc("GET /fleet-agent-linux-amd64", func(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, *agentAMD64) })
 	mux.HandleFunc("GET /fleet-agent-linux-arm64", func(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, *agentARM64) })
 	mux.HandleFunc("GET /install.sh", cp.handleInstallScript)
@@ -354,6 +355,7 @@ func main() {
 	mux.HandleFunc("/api/v1/certificates", cp.handleCertificates)
 	mux.HandleFunc("/api/v1/routes", cp.handleProxyRoutes)
 	mux.HandleFunc("/api/v1/resources", cp.handleResources)
+	mux.HandleFunc("/api/v1/resources/notion-config", cp.handleNotionConfig)
 	mux.HandleFunc("POST /api/v1/resources/sync-notion", cp.handleNotionSync)
 	mux.HandleFunc("POST /api/v1/resources/probe", cp.handleProbeResources)
 	mux.HandleFunc("GET /api/v1/backup", cp.handleHotBackup)
@@ -520,31 +522,158 @@ echo "[+] Fleet Agent installation complete!"
 	_, _ = w.Write(buf.Bytes())
 }
 
+func liveOrEmbeddedWebHandler(embeddedSubFS fs.FS) http.Handler {
+	embeddedServer := http.FileServer(http.FS(embeddedSubFS))
+	diskDirs := []string{
+		"cmd/server/web",
+		"/opt/fleet-management/cmd/server/web",
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+			for _, dir := range diskDirs {
+				p := filepath.Join(dir, "index.html")
+				if info, err := os.Stat(p); err == nil && !info.IsDir() {
+					http.ServeFile(w, r, p)
+					return
+				}
+			}
+		}
+		embeddedServer.ServeHTTP(w, r)
+	})
+}
+
+func NormalizeNotionDatabaseID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if qIdx := strings.Index(s, "?"); qIdx >= 0 {
+		s = s[:qIdx]
+	}
+	if hIdx := strings.Index(s, "#"); hIdx >= 0 {
+		s = s[:hIdx]
+	}
+	s = strings.TrimRight(s, "/")
+	if slashIdx := strings.LastIndex(s, "/"); slashIdx >= 0 {
+		s = s[slashIdx+1:]
+	}
+	// Strip dashes to look for trailing 32 hex chars (Notion page/database slug format: Title-32hex)
+	noDash := strings.ReplaceAll(s, "-", "")
+	if len(noDash) >= 32 {
+		tail := noDash[len(noDash)-32:]
+		isHex := true
+		for _, ch := range tail {
+			if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
+				isHex = false
+				break
+			}
+		}
+		if isHex {
+			low := strings.ToLower(tail)
+			return fmt.Sprintf("%s-%s-%s-%s-%s", low[0:8], low[8:12], low[12:16], low[16:20], low[20:32])
+		}
+	}
+	return s
+}
+
+func MaskNotionKey(key string) string {
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return ""
+	}
+	if len(k) <= 10 {
+		return "****"
+	}
+	return k[:7] + "..." + k[len(k)-4:]
+}
+
+func (cp *ControlPlane) resolveNotionConfig() (string, string, bool) {
+	dbID := NormalizeNotionDatabaseID(cp.notionDBID)
+	apiKey := strings.TrimSpace(cp.notionAPIKey)
+	if rec, err := cp.store.GetNotionConfig(); err == nil && rec != nil {
+		if strings.TrimSpace(rec.DatabaseID) != "" {
+			dbID = NormalizeNotionDatabaseID(rec.DatabaseID)
+		}
+		if strings.TrimSpace(rec.APIKey) != "" {
+			apiKey = strings.TrimSpace(rec.APIKey)
+		}
+	}
+	if dbID == "" {
+		dbID = "41918af3-0b67-8152-86a8-000b7b516d50"
+	}
+	return dbID, apiKey, apiKey != "" && dbID != ""
+}
+
+func (cp *ControlPlane) handleNotionConfig(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		dbID, apiKey, configured := cp.resolveNotionConfig()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"configured":     configured,
+			"database_id":    dbID,
+			"api_key_masked": MaskNotionKey(apiKey),
+		})
+	case http.MethodPost:
+		var req struct {
+			DatabaseID string `json:"database_id"`
+			APIKey     string `json:"api_key"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		normDBID := NormalizeNotionDatabaseID(req.DatabaseID)
+		if err := cp.store.SaveNotionConfig(normDBID, strings.TrimSpace(req.APIKey)); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		dbID, apiKey, configured := cp.resolveNotionConfig()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"configured":     configured,
+			"database_id":    dbID,
+			"api_key_masked": MaskNotionKey(apiKey),
+		})
+	default:
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
 func (cp *ControlPlane) handleNotionSync(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	if cp.notionAPIKey == "" {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": "notion not configured: set NOTION_API_KEY"})
-		return
-	}
-
 	var req struct {
 		ResourceID   string `json:"resource_id"`
 		NotionPageID string `json:"notion_page_id"`
+		DatabaseID   string `json:"database_id"`
+		APIKey       string `json:"api_key"`
+		Direction    string `json:"direction"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, err.Error(), 400)
 		return
 	}
 
+	if strings.TrimSpace(req.DatabaseID) != "" || strings.TrimSpace(req.APIKey) != "" {
+		_ = cp.store.SaveNotionConfig(NormalizeNotionDatabaseID(req.DatabaseID), strings.TrimSpace(req.APIKey))
+	}
+
+	dbID, apiKey, configured := cp.resolveNotionConfig()
+	if !configured {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "notion not configured: set NOTION_API_KEY or configure Notion Database ID & API Key in the Free Resources panel"})
+		return
+	}
+
 	syncOne := func(res *store.FreeResourceRecord, pageID string) (string, string, error) {
 		if pageID == "" {
-			foundID, err := cp.notionFindPageByName(res.Name)
+			foundID, err := cp.notionFindPageByNameWithConfig(dbID, apiKey, res.Name)
 			if err != nil {
 				return "", "", err
 			}
@@ -553,50 +682,72 @@ func (cp *ControlPlane) handleNotionSync(w http.ResponseWriter, r *http.Request)
 
 		props := cp.notionBuildProperties(res)
 		if pageID == "" {
-			newID, err := cp.notionCreatePage(props)
+			newID, err := cp.notionCreatePageWithConfig(dbID, apiKey, props)
 			if err != nil {
 				return "", "", err
 			}
 			return newID, "created", nil
 		}
-		if err := cp.notionUpdatePage(pageID, props); err != nil {
+		if err := cp.notionUpdatePageWithConfig(apiKey, pageID, props); err != nil {
 			return "", "", err
 		}
 		return pageID, "updated", nil
 	}
 
-	if req.ResourceID == "all" {
-		resources, err := cp.store.ListFreeResources(nil, nil)
-		if err != nil {
-			http.Error(w, err.Error(), 500)
-			return
+	if req.ResourceID == "" || req.ResourceID == "all" {
+		dir := strings.ToLower(strings.TrimSpace(req.Direction))
+		if dir == "" {
+			dir = "push"
 		}
 
+		var pulled, pullCreated, pullUpdated int
 		var synced, created, updated int
 		var failed []map[string]string
 
-		for _, res := range resources {
-			id, action, err := syncOne(&res, "")
+		if dir == "pull" || dir == "both" {
+			pCount, pCreated, pUpdated, pErr := cp.notionPullFromDatabase(dbID, apiKey)
+			pulled = pCount
+			pullCreated = pCreated
+			pullUpdated = pUpdated
+			if pErr != nil {
+				failed = append(failed, map[string]string{"name": "notion_pull", "error": pErr.Error()})
+			}
+		}
+
+		if dir == "push" || dir == "both" {
+			resources, err := cp.store.ListFreeResources(nil, nil)
 			if err != nil {
-				failed = append(failed, map[string]string{"name": res.Name, "error": err.Error()})
-				continue
+				http.Error(w, err.Error(), 500)
+				return
 			}
-			synced++
-			if action == "created" {
-				created++
-			} else {
-				updated++
+			for _, res := range resources {
+				id, action, err := syncOne(&res, "")
+				if err != nil {
+					failed = append(failed, map[string]string{"name": res.Name, "error": err.Error()})
+					continue
+				}
+				synced++
+				if action == "created" {
+					created++
+				} else {
+					updated++
+				}
+				_ = id
 			}
-			_ = id
 		}
 
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status":  "synced",
-			"synced":  synced,
-			"created": created,
-			"updated": updated,
-			"failed":  failed,
+			"status":       "synced",
+			"database_id":  dbID,
+			"direction":    dir,
+			"pulled":       pulled,
+			"pull_created": pullCreated,
+			"pull_updated": pullUpdated,
+			"synced":       synced,
+			"created":      created,
+			"updated":      updated,
+			"failed":       failed,
 		})
 		return
 	}
@@ -618,13 +769,18 @@ func (cp *ControlPlane) handleNotionSync(w http.ResponseWriter, r *http.Request)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]string{
 		"status":         "synced",
+		"database_id":    dbID,
 		"notion_page_id": id,
 		"action":         action,
 	})
 }
 
-func (cp *ControlPlane) notionRequest(method, path string, body any) ([]byte, int, error) {
-	u := "https://api.notion.com/v1" + path
+func (cp *ControlPlane) notionRequestWithKey(apiKey, method, path string, body any) ([]byte, int, error) {
+	base := strings.TrimRight(cp.notionBaseURL, "/")
+	if base == "" {
+		base = "https://api.notion.com/v1"
+	}
+	u := base + path
 	var bodyReader io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -638,9 +794,10 @@ func (cp *ControlPlane) notionRequest(method, path string, body any) ([]byte, in
 	if err != nil {
 		return nil, 0, err
 	}
-	req.Header.Set("Authorization", "Bearer "+cp.notionAPIKey)
+	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Notion-Version", "2022-06-28")
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)")
 
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(req)
@@ -656,7 +813,7 @@ func (cp *ControlPlane) notionRequest(method, path string, body any) ([]byte, in
 	return respBody, resp.StatusCode, nil
 }
 
-func (cp *ControlPlane) notionFindPageByName(name string) (string, error) {
+func (cp *ControlPlane) notionFindPageByNameWithConfig(dbID, apiKey, name string) (string, error) {
 	filter := map[string]any{
 		"property": "名称",
 		"title": map[string]any{
@@ -667,7 +824,7 @@ func (cp *ControlPlane) notionFindPageByName(name string) (string, error) {
 		"filter":    filter,
 		"page_size": 1,
 	}
-	respBody, _, err := cp.notionRequest("POST", "/databases/"+cp.notionDBID+"/query", body)
+	respBody, _, err := cp.notionRequestWithKey(apiKey, "POST", "/databases/"+dbID+"/query", body)
 	if err != nil {
 		return "", err
 	}
@@ -685,21 +842,21 @@ func (cp *ControlPlane) notionFindPageByName(name string) (string, error) {
 	return result.Results[0].ID, nil
 }
 
-func (cp *ControlPlane) notionCreatePage(props map[string]any) (string, error) {
+func (cp *ControlPlane) notionCreatePageWithConfig(dbID, apiKey string, props map[string]any) (string, error) {
 	body := map[string]any{
 		"parent": map[string]any{
-			"database_id": cp.notionDBID,
+			"database_id": dbID,
 		},
 		"properties": props,
 	}
-	respBody, statusCode, err := cp.notionRequest("POST", "/pages", body)
+	respBody, statusCode, err := cp.notionRequestWithKey(apiKey, "POST", "/pages", body)
 	if err != nil {
 		if statusCode == 400 && strings.Contains(err.Error(), "data_source") {
 			body["parent"] = map[string]any{
 				"type":           "data_source_id",
-				"data_source_id": cp.notionDBID,
+				"data_source_id": dbID,
 			}
-			respBody, _, err = cp.notionRequest("POST", "/pages", body)
+			respBody, _, err = cp.notionRequestWithKey(apiKey, "POST", "/pages", body)
 			if err != nil {
 				return "", err
 			}
@@ -716,12 +873,134 @@ func (cp *ControlPlane) notionCreatePage(props map[string]any) (string, error) {
 	return result.ID, nil
 }
 
-func (cp *ControlPlane) notionUpdatePage(pageID string, props map[string]any) error {
+func (cp *ControlPlane) notionUpdatePageWithConfig(apiKey, pageID string, props map[string]any) error {
 	body := map[string]any{
 		"properties": props,
 	}
-	_, _, err := cp.notionRequest("PATCH", "/pages/"+pageID, body)
+	_, _, err := cp.notionRequestWithKey(apiKey, "PATCH", "/pages/"+pageID, body)
 	return err
+}
+
+func (cp *ControlPlane) notionPullFromDatabase(dbID, apiKey string) (int, int, int, error) {
+	respBody, _, err := cp.notionRequestWithKey(apiKey, "POST", "/databases/"+dbID+"/query", map[string]any{"page_size": 100})
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	var payload struct {
+		Results []struct {
+			Properties map[string]map[string]any `json:"properties"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(respBody, &payload); err != nil {
+		return 0, 0, 0, err
+	}
+
+	extractText := func(prop map[string]any) string {
+		if prop == nil {
+			return ""
+		}
+		for _, key := range []string{"title", "rich_text"} {
+			if arr, ok := prop[key].([]any); ok {
+				var parts []string
+				for _, item := range arr {
+					if m, ok := item.(map[string]any); ok {
+						if pt, ok := m["plain_text"].(string); ok && pt != "" {
+							parts = append(parts, pt)
+						} else if txt, ok := m["text"].(map[string]any); ok {
+							if c, ok := txt["content"].(string); ok {
+								parts = append(parts, c)
+							}
+						}
+					}
+				}
+				return strings.TrimSpace(strings.Join(parts, ""))
+			}
+		}
+		if sel, ok := prop["select"].(map[string]any); ok {
+			if n, ok := sel["name"].(string); ok {
+				return strings.TrimSpace(n)
+			}
+		}
+		if st, ok := prop["status"].(map[string]any); ok {
+			if n, ok := st["name"].(string); ok {
+				return strings.TrimSpace(n)
+			}
+		}
+		if u, ok := prop["url"].(string); ok {
+			return strings.TrimSpace(u)
+		}
+		return ""
+	}
+
+	var pulled, created, updated int
+	for _, page := range payload.Results {
+		props := page.Properties
+		name := extractText(props["名称"])
+		if name == "" {
+			name = extractText(props["Name"])
+		}
+		if name == "" {
+			for _, v := range props {
+				if t, ok := v["type"].(string); ok && t == "title" {
+					name = extractText(v)
+					if name != "" {
+						break
+					}
+				}
+			}
+		}
+		if name == "" {
+			continue
+		}
+		category := extractText(props["类别"])
+		if category == "" {
+			category = extractText(props["Category"])
+		}
+		if category == "" {
+			category = "其他"
+		}
+		status := extractText(props["状态"])
+		if status == "" {
+			status = extractText(props["Status"])
+		}
+		if status == "" {
+			status = "正常"
+		}
+		quota := extractText(props["免费额度"])
+		if quota == "" {
+			quota = extractText(props["Quota"])
+		}
+		note := extractText(props["备注"])
+		if note == "" {
+			note = extractText(props["Note"])
+		}
+		link := extractText(props["链接"])
+		if link == "" {
+			link = extractText(props["Link"])
+		}
+
+		var expPtr *time.Time
+		if dateProp := props["到期日"]; dateProp != nil {
+			if dObj, ok := dateProp["date"].(map[string]any); ok {
+				if startStr, ok := dObj["start"].(string); ok && len(startStr) >= 10 {
+					if t, err := time.Parse("2006-01-02", startStr[:10]); err == nil {
+						expPtr = &t
+					}
+				}
+			}
+		}
+
+		_, action, uErr := cp.store.UpsertFreeResourceByName(name, category, status, expPtr, quota, note, link)
+		if uErr == nil {
+			pulled++
+			if action == "created" {
+				created++
+			} else {
+				updated++
+			}
+		}
+	}
+	return pulled, created, updated, nil
 }
 
 func (cp *ControlPlane) notionBuildProperties(res *store.FreeResourceRecord) map[string]any {
