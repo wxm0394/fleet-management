@@ -21,7 +21,10 @@
     <div class="container mx-auto p-4">
         <div class="flex justify-between items-center mb-4">
             <h1 class="text-2xl font-bold">Fleet Management Dashboard</h1>
-            <button id="generate-token" class="bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded">+ Generate New Node</button>
+            <div class="flex items-center gap-2">
+                <button id="backup-db-btn" class="bg-teal-700 hover:bg-teal-600 text-white font-semibold py-2 px-3 rounded text-sm">⬇ Backup SQLite</button>
+                <button id="generate-token" class="bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded">+ Generate New Node</button>
+            </div>
         </div>
 
         <!-- Tab Navigation -->
@@ -29,6 +32,7 @@
             <button id="tab-nodes" class="tab-btn active border-b-2 border-blue-600 text-blue-400 font-medium pb-2 px-1">Nodes</button>
             <button id="tab-dns" class="tab-btn border-b-2 border-transparent text-gray-400 hover:text-gray-200 font-medium pb-2 px-1">DNS & ACME</button>
             <button id="tab-routes" class="tab-btn border-b-2 border-transparent text-gray-400 hover:text-gray-200 font-medium pb-2 px-1">Proxy Routes</button>
+            <button id="tab-pve" class="tab-btn border-b-2 border-transparent text-gray-400 hover:text-gray-200 font-medium pb-2 px-1">Proxmox VE (16G Host)</button>
             <button id="tab-stacks" class="tab-btn border-b-2 border-transparent text-gray-400 hover:text-gray-200 font-medium pb-2 px-1">Docker Compose</button>
             <button id="tab-free-resources" class="tab-btn border-b-2 border-transparent text-gray-400 hover:text-gray-200 font-medium pb-2 px-1">Free Resources</button>
         </div>
@@ -139,6 +143,10 @@
                     <input id="stack-name" type="text" class="bg-gray-700 border border-gray-600 rounded w-full p-2 text-white mb-2" placeholder="my-stack">
                 </div>
                 <div>
+                    <label class="block text-sm font-medium mb-2">Target Tag / Hostname (leave blank or 'all' for all online nodes)</label>
+                    <input id="stack-tag" type="text" class="bg-gray-700 border border-gray-600 rounded w-full p-2 text-white mb-2" placeholder="all">
+                </div>
+                <div>
                     <label class="block text-sm font-medium mb-2">YAML Content</label>
                     <textarea id="stack-yaml" rows="5" class="bg-gray-800 border border-gray-600 rounded w-full p-2 text-white mb-4" style="height: 200px;"></textarea>
                 </div>
@@ -147,12 +155,79 @@
         </div>
     </div>
 
+    <!-- Proxmox VE Native Management Modal -->
+    <div id="pve-modal" class="fixed inset-0 bg-black bg-opacity-60 hidden flex items-center justify-center z-40">
+        <div class="bg-gray-800 p-6 rounded-lg w-11/12 max-w-5xl max-h-[88vh] overflow-y-auto space-y-5 border border-gray-700">
+            <div class="flex justify-between items-center border-b border-gray-700 pb-3">
+                <div>
+                    <h2 class="text-xl font-bold text-white">Proxmox VE Native Control (16GB Home Host · LXC &amp; QEMU)</h2>
+                    <p class="text-xs text-gray-400 mt-0.5">Direct /api2/json integration via PVEAPIToken — manage all LXC containers and QEMU VMs without installing per-guest agents.</p>
+                </div>
+                <button id="close-pve-modal" class="bg-gray-700 hover:bg-gray-600 text-white px-3 py-1.5 rounded text-sm">Close</button>
+            </div>
+
+            <!-- PVE API Connection Settings -->
+            <div class="bg-gray-900/80 border border-gray-700 rounded-lg p-4 space-y-3">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span class="text-sm font-semibold text-teal-400">PVE API Connection (AES-256-GCM Encrypted at Rest)</span>
+                    <span id="pve-config-status" class="text-xs font-mono text-gray-400">Checking...</span>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    <div>
+                        <label class="block text-xs text-gray-400 mb-1">PVE API URL</label>
+                        <input id="pve-api-url" type="text" class="bg-gray-800 border border-gray-600 rounded w-full p-2 text-xs font-mono text-white" placeholder="https://127.0.0.1:8006">
+                    </div>
+                    <div>
+                        <label class="block text-xs text-gray-400 mb-1">PVE API Token (user@pam!tokenid=secret)</label>
+                        <input id="pve-api-token" type="password" class="bg-gray-800 border border-gray-600 rounded w-full p-2 text-xs font-mono text-white" placeholder="root@pam!fleet=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx">
+                    </div>
+                    <div class="flex items-end gap-3">
+                        <label class="inline-flex items-center gap-1.5 text-xs text-gray-300 mb-2 cursor-pointer">
+                            <input id="pve-insecure-tls" type="checkbox" checked class="accent-teal-500">
+                            <span>Allow Self-Signed TLS (:8006)</span>
+                        </label>
+                        <button id="pve-save-btn" class="bg-teal-600 hover:bg-teal-500 text-white font-semibold py-2 px-4 rounded text-xs ml-auto">Save &amp; Refresh PVE</button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- PVE Host 16GB RAM Budget Summary -->
+            <div id="pve-hosts-summary" class="grid grid-cols-1 gap-3"></div>
+
+            <!-- PVE LXC & QEMU Guests Table -->
+            <div>
+                <h3 class="text-sm font-bold text-gray-200 mb-2">LXC Containers &amp; QEMU Virtual Machines</h3>
+                <div class="overflow-x-auto">
+                    <table class="w-full border-collapse text-xs">
+                        <thead>
+                            <tr class="bg-gray-900 text-gray-300">
+                                <th class="border border-gray-700 p-2 text-left">VMID</th>
+                                <th class="border border-gray-700 p-2 text-left">Type</th>
+                                <th class="border border-gray-700 p-2 text-left">Name</th>
+                                <th class="border border-gray-700 p-2 text-left">Node</th>
+                                <th class="border border-gray-700 p-2 text-left">Status</th>
+                                <th class="border border-gray-700 p-2 text-left">CPU</th>
+                                <th class="border border-gray-700 p-2 text-left">Memory (Used / Max)</th>
+                                <th class="border border-gray-700 p-2 text-left">Disk</th>
+                                <th class="border border-gray-700 p-2 text-left">Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody id="pve-guests-table">
+                            <tr><td colspan="9" class="text-center p-4 text-gray-400">Configure PVE API URL and Token above to load LXC/QEMU guests.</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <!-- Free Resources Modal -->
     <div id="free-resources-modal" class="fixed inset-0 bg-black bg-opacity-50 hidden flex items-center justify-center">
         <div class="bg-gray-800 p-6 rounded-lg w-4/5 max-w-3xl h-auto">
             <div class="space-y-4">
-                <div>
-                    <h2 class="text-xl font-bold">Free Resources</h2>
+                <div class="flex justify-between items-center">
+                    <h2 class="text-xl font-bold">Free Resources (17 Seeded Assets + Live HTTP Prober)</h2>
+                    <button id="probe-resources-btn" class="bg-blue-600 hover:bg-blue-500 text-white font-semibold px-3 py-1.5 rounded text-xs">⚡ Probe All Links &amp; Expiry</button>
                 </div>
                 <div>
                     <table class="w-full border-collapse">
@@ -234,10 +309,16 @@
                 document.getElementById('dns-modal').classList.add('hidden');
                 document.getElementById('cert-modal').classList.add('hidden');
                 document.getElementById('routes-modal').classList.add('hidden');
+                document.getElementById('pve-modal').classList.add('hidden');
                 document.getElementById('stacks-modal').classList.add('hidden');
                 document.getElementById('free-resources-modal').classList.add('hidden');
 
                 if (btn.id === 'tab-nodes') {
+                    fetchNodes();
+                } else if (btn.id === 'tab-pve') {
+                    document.getElementById('pve-modal').classList.remove('hidden');
+                    fetchPVEOverview();
+                } else if (false) {
                     fetchNodes();
                 } else if (btn.id === 'tab-dns') {
                     document.getElementById('dns-modal').classList.remove('hidden');
@@ -318,9 +399,30 @@
             }
 
             const statusColor = node.online ? 'bg-green-500' : 'bg-red-500';
-            const cpuColor = node.online ? 'bg-blue-600' : 'bg-gray-500';
-            const memColor = node.online ? 'bg-green-600' : 'bg-gray-500';
-            const diskColor = node.online ? 'bg-yellow-600' : 'bg-gray-500';
+            const cpuPct = node.cpu_percent ?? node.cpuPercent ?? 0;
+            const memPct = node.mem_percent ?? node.memPercent ?? 0;
+            const memUsed = node.mem_used_mb ?? node.memUsedMB ?? 0;
+            const memTotal = node.mem_total_mb ?? node.memTotalMB ?? 0;
+            const diskUsed = node.disk_used_gb ?? node.diskUsedGB ?? 0;
+            const diskTotal = Math.max(node.disk_total_gb ?? node.diskTotalGB ?? 1, 1);
+            const netRx = node.net_rx_bps ?? node.netRxBps ?? 0;
+            const netTx = node.net_tx_bps ?? node.netTxBps ?? 0;
+            const cpuTemp = node.cpu_temp_c ?? node.cpuTempC ?? 0;
+            const fmtRate = (bps) => bps >= 1048576 ? (bps / 1048576).toFixed(2) + ' MB/s' : (bps / 1024).toFixed(1) + ' KB/s';
+            const history = Array.isArray(node.history) ? node.history : [];
+            const buildSparkline = (pts, key, color) => {
+                if (!pts || pts.length < 2) return '';
+                const w = 130, h = 24;
+                const coords = pts.map((p, idx) => {
+                    const x = ((idx / Math.max(pts.length - 1, 1)) * w).toFixed(1);
+                    const val = Math.max(0, Math.min(Number(p[key] ?? 0), 100));
+                    const y = (h - (val / 100) * (h - 4) - 2).toFixed(1);
+                    return `${x},${y}`;
+                }).join(' ');
+                return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" class="inline-block ml-auto"><polyline fill="none" stroke="${color}" stroke-width="1.75" points="${coords}" /></svg>`;
+            };
+            const cpuSpark = buildSparkline(history, 'cpu_percent', '#3b82f6');
+            const memSpark = buildSparkline(history, 'mem_percent', '#22c55e');
 
             return `
                 <div class="bg-gray-800 p-4 rounded-lg shadow-lg hover:shadow-xl transition-shadow">
@@ -328,33 +430,44 @@
                         <h2 class="text-lg font-bold truncate" title="${node.hostname}">${node.hostname}</h2>
                         <span class="text-xs text-gray-500 truncate" title="${node.id}">${node.id.substring(0, 8)}...</span>
                     </div>
-                    <div class="text-sm text-gray-400 mb-2">
-                        ${node.os}/${node.arch}
+                    <div class="text-sm text-gray-400 mb-2 flex justify-between">
+                        <span>${node.os}/${node.arch}</span>
+                        ${cpuTemp > 0 ? `<span class="text-xs text-amber-400 font-mono">${cpuTemp.toFixed(1)}°C</span>` : ''}
                     </div>
-                    <div class="flex items-center mb-2">
-                        <span class="inline-block w-2 h-2 rounded-full mr-2 ${statusColor}"></span>
-                        <span class="text-sm">${node.online ? 'Online' : 'Offline'}</span>
+                    <div class="flex items-center justify-between mb-2">
+                        <div class="flex items-center gap-2">
+                            <span class="inline-block w-2 h-2 rounded-full ${statusColor}"></span>
+                            <span class="text-sm">${node.online ? 'Online' : 'Offline'}</span>
+                            ${node.circuit_state ? `<span class="text-[11px] font-mono px-1.5 py-0.5 rounded ${node.circuit_state === 'open' ? 'bg-red-900/70 text-red-300' : 'bg-teal-900/60 text-teal-300'}">${node.circuit_state} · w=${node.adaptive_weight ?? 1}x</span>` : ''}
+                        </div>
+                        <span class="text-xs text-gray-400 font-mono metric-value">↓ ${fmtRate(netRx)} · ↑ ${fmtRate(netTx)}</span>
                     </div>
                     <div class="mb-3">
-                        <div class="text-xs text-gray-400 mb-1">CPU</div>
-                        <div class="w-full bg-gray-700 rounded-full h-2">
-                            <div class="bg-blue-600 h-2 rounded-full transition-width" style="width: ${Math.min(node.cpuPercent ?? 0, 100)}%"></div>
+                        <div class="flex items-center justify-between text-xs text-gray-400 mb-1">
+                            <span>CPU (24h Trend)</span>
+                            ${cpuSpark}
                         </div>
-                        <span class="text-xs text-gray-300 metric-value">${(node.cpuPercent ?? 0).toFixed(1)}%</span>
+                        <div class="w-full bg-gray-700 rounded-full h-2">
+                            <div class="bg-blue-600 h-2 rounded-full transition-width" style="width: ${Math.min(cpuPct, 100)}%"></div>
+                        </div>
+                        <span class="text-xs text-gray-300 metric-value">${Number(cpuPct).toFixed(1)}%</span>
                     </div>
                     <div class="mb-3">
-                        <div class="text-xs text-gray-400 mb-1">Mem</div>
-                        <div class="w-full bg-gray-700 rounded-full h-2">
-                            <div class="bg-green-600 h-2 rounded-full transition-width" style="width: ${Math.min(node.memPercent ?? 0, 100)}%"></div>
+                        <div class="flex items-center justify-between text-xs text-gray-400 mb-1">
+                            <span>Mem (24h Trend)</span>
+                            ${memSpark}
                         </div>
-                        <span class="text-xs text-gray-300 metric-value">${(node.memUsedMB ?? 0)}MB / ${(node.memTotalMB ?? 0)}MB</span>
+                        <div class="w-full bg-gray-700 rounded-full h-2">
+                            <div class="bg-green-600 h-2 rounded-full transition-width" style="width: ${Math.min(memPct, 100)}%"></div>
+                        </div>
+                        <span class="text-xs text-gray-300 metric-value">${memUsed}MB / ${memTotal}MB</span>
                     </div>
                     <div class="mb-3">
                         <div class="text-xs text-gray-400 mb-1">Disk</div>
                         <div class="w-full bg-gray-700 rounded-full h-2">
-                            <div class="bg-yellow-600 h-2 rounded-full transition-width" style="width: ${Math.min((node.diskUsedGB ?? 0) / (node.diskTotalGB ?? 1) * 100, 100)}%"></div>
+                            <div class="bg-yellow-600 h-2 rounded-full transition-width" style="width: ${Math.min((diskUsed / diskTotal) * 100, 100)}%"></div>
                         </div>
-                        <span class="text-xs text-gray-300 metric-value">${node.diskUsedGB ?? 0}GB / ${node.diskTotalGB ?? 1}GB</span>
+                        <span class="text-xs text-gray-300 metric-value">${diskUsed}GB / ${diskTotal}GB</span>
                     </div>
                     <div class="mb-3">
                         <div class="text-xs text-gray-400 mb-1">Tags</div>
@@ -368,33 +481,13 @@
             `;
         };
 
-        // Fetch nodes and update UI
+        // Fetch nodes and update UI (metrics are aggregated in a single GET /api/v1/nodes response)
         async function fetchNodes() {
             try {
                 const response = await apiFetch('/api/v1/nodes');
                 if (!response.ok) return;
                 const nodes = await response.json();
-                nodesContainer.innerHTML = '';
-
-                for (const node of nodes) {
-                    if (node.online) {
-                        try {
-                            const metricsResponse = await apiFetch(`/api/v1/nodes/${node.id}/metrics`);
-                            if (metricsResponse.ok) {
-                                const metrics = await metricsResponse.json();
-                                node.cpuPercent = metrics.cpuPercent ?? node.cpuPercent;
-                                node.memPercent = metrics.memPercent ?? node.memPercent;
-                                node.diskUsedGB = metrics.diskUsedGB ?? node.diskUsedGB;
-                                node.diskTotalGB = metrics.diskTotalGB ?? node.diskTotalGB;
-                                node.memUsedMB = metrics.memUsedMB ?? node.memUsedMB;
-                                node.memTotalMB = metrics.memTotalMB ?? node.memTotalMB;
-                            }
-                        } catch (e) {
-                            console.warn('Failed to fetch metrics for node:', node.id, e);
-                        }
-                    }
-                    nodesContainer.innerHTML += nodeTemplate(node);
-                }
+                nodesContainer.innerHTML = (nodes || []).map(node => nodeTemplate(node)).join('');
             } catch (error) {
                 console.error('Error fetching nodes:', error);
             }
@@ -524,13 +617,17 @@
                 });
             }
 
-            // Connect to WebSocket with token or admin key if applicable
+            // Connect to WebSocket with admin_key query parameter & resize frame
             const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
             const host = window.location.host;
-            socket = new WebSocket(`${protocol}//${host}/api/v1/nodes/${nodeId}/pty`);
+            const key = getAdminKey() || '';
+            socket = new WebSocket(`${protocol}//${host}/api/v1/nodes/${nodeId}/pty?admin_key=${encodeURIComponent(key)}`);
 
             socket.onopen = () => {
                 terminal.write('\r\nConnected to node terminal\r\n');
+                if (terminal.cols && terminal.rows) {
+                    socket.send(JSON.stringify({ type: 'resize', cols: terminal.cols, rows: terminal.rows }));
+                }
             };
 
             socket.onmessage = (event) => {
@@ -591,9 +688,164 @@
             });
         }
 
-        // Initial load
+        // Wire Docker Compose Stack deploy button
+        document.getElementById('stack-deploy-btn')?.addEventListener('click', async () => {
+            const name = document.getElementById('stack-name')?.value?.trim();
+            const targetTag = document.getElementById('stack-tag')?.value?.trim() || 'all';
+            const yamlContent = document.getElementById('stack-yaml')?.value || '';
+            if (!name || !yamlContent) return;
+            await apiFetch('/api/v1/stacks', {
+                method: 'POST',
+                body: JSON.stringify({ name, target_tag: targetTag, yaml_content: yamlContent })
+            });
+            document.getElementById('stacks-modal').classList.add('hidden');
+        });
+
+        async function fetchProxyRoutes() {
+            await apiFetch('/api/v1/routes');
+        }
+
+        async function fetchComposeStacks() {
+            await apiFetch('/api/v1/stacks');
+        }
+
+        // Proxmox VE Native Overview & Guest Lifecycle Control
+        document.getElementById('close-pve-modal')?.addEventListener('click', () => {
+            document.getElementById('pve-modal').classList.add('hidden');
+        });
+
+        async function fetchPVEOverview() {
+            try {
+                const res = await apiFetch('/api/v1/pve/overview');
+                if (!res.ok) return;
+                const data = await res.json();
+                const urlInput = document.getElementById('pve-api-url');
+                if (urlInput && data.api_url) urlInput.value = data.api_url;
+                const insecInput = document.getElementById('pve-insecure-tls');
+                if (insecInput) insecInput.checked = Boolean(data.insecure_tls);
+                const statusEl = document.getElementById('pve-config-status');
+                if (statusEl) {
+                    statusEl.textContent = data.configured
+                        ? (data.error ? `Error: ${data.error}` : `Connected · Token: ${data.token_masked || 'OK'}`)
+                        : 'Not configured yet';
+                }
+
+                const hostDiv = document.getElementById('pve-hosts-summary');
+                if (hostDiv) {
+                    hostDiv.innerHTML = (data.hosts || []).map(h => `
+                        <div class="bg-gray-900 border border-gray-700 rounded-lg p-4 flex flex-wrap items-center justify-between gap-4">
+                            <div>
+                                <div class="text-sm font-bold text-white">PVE Node: ${h.node} (${h.status})</div>
+                                <div class="text-xs text-gray-400 mt-0.5">LXC: ${h.running_lxc}/${h.total_lxc} running · QEMU VM: ${h.running_qemu}/${h.total_qemu} running</div>
+                            </div>
+                            <div class="flex flex-wrap gap-6 text-xs font-mono">
+                                <div><span class="text-gray-400">CPU:</span> <strong class="text-blue-400">${h.cpu_percent}%</strong> (${h.max_cpu} cores)</div>
+                                <div><span class="text-gray-400">Host RAM:</span> <strong class="text-green-400">${h.mem_used_mb} / ${h.mem_total_mb} MB</strong> (${h.mem_percent}%)</div>
+                                <div><span class="text-gray-400">Guest Allocated:</span> <strong class="text-amber-400">${h.allocated_guest_mem_mb} MB</strong></div>
+                                <div><span class="text-gray-400">Free Headroom:</span> <strong class="text-teal-400">${h.free_headroom_mem_mb} MB</strong></div>
+                            </div>
+                        </div>
+                    `).join('');
+                }
+
+                const tbody = document.getElementById('pve-guests-table');
+                if (tbody) {
+                    if (!data.guests || data.guests.length === 0) {
+                        tbody.innerHTML = `<tr><td colspan="9" class="text-center p-4 text-gray-400">${data.error || 'No LXC or QEMU guests found.'}</td></tr>`;
+                    } else {
+                        tbody.innerHTML = data.guests.map(g => `
+                            <tr class="hover:bg-gray-700/40">
+                                <td class="border border-gray-700 p-2 font-mono font-bold">${g.vmid}</td>
+                                <td class="border border-gray-700 p-2 uppercase font-mono ${g.type === 'lxc' ? 'text-teal-400' : 'text-purple-400'}">${g.type}</td>
+                                <td class="border border-gray-700 p-2 font-semibold">${g.name}</td>
+                                <td class="border border-gray-700 p-2 font-mono">${g.node}</td>
+                                <td class="border border-gray-700 p-2">
+                                    <span class="px-2 py-0.5 rounded text-xs font-semibold ${g.status === 'running' ? 'bg-green-900/60 text-green-300' : 'bg-gray-700 text-gray-300'}">${g.status}</span>
+                                </td>
+                                <td class="border border-gray-700 p-2 font-mono">${g.cpu_percent}% (${g.max_cpu}c)</td>
+                                <td class="border border-gray-700 p-2 font-mono">${g.mem_used_mb} / ${g.mem_max_mb} MB (${g.mem_percent}%)</td>
+                                <td class="border border-gray-700 p-2 font-mono">${g.disk_used_gb} / ${g.disk_max_gb} GB</td>
+                                <td class="border border-gray-700 p-2 space-x-1 whitespace-nowrap">
+                                    <button onclick="pveGuestAction('${g.node}', '${g.type}', ${g.vmid}, 'start')" class="bg-green-700 hover:bg-green-600 text-white px-2 py-1 rounded">Start</button>
+                                    <button onclick="pveGuestAction('${g.node}', '${g.type}', ${g.vmid}, 'stop')" class="bg-red-700 hover:bg-red-600 text-white px-2 py-1 rounded">Stop</button>
+                                    <button onclick="pveGuestAction('${g.node}', '${g.type}', ${g.vmid}, 'reboot')" class="bg-amber-700 hover:bg-amber-600 text-white px-2 py-1 rounded">Reboot</button>
+                                    <button onclick="pveGuestAction('${g.node}', '${g.type}', ${g.vmid}, 'snapshot')" class="bg-blue-700 hover:bg-blue-600 text-white px-2 py-1 rounded">Snapshot</button>
+                                </td>
+                            </tr>
+                        `).join('');
+                    }
+                }
+            } catch (err) {
+                console.error('Error fetching PVE overview:', err);
+            }
+        }
+
+        async function pveGuestAction(node, type, vmid, action) {
+            await apiFetch(`/api/v1/pve/guests/${encodeURIComponent(node)}/${encodeURIComponent(type)}/${vmid}/action`, {
+                method: 'POST',
+                body: JSON.stringify({ action })
+            });
+            setTimeout(fetchPVEOverview, 600);
+        }
+
+        document.getElementById('pve-save-btn')?.addEventListener('click', async () => {
+            const api_url = document.getElementById('pve-api-url')?.value?.trim() || 'https://127.0.0.1:8006';
+            const api_token = document.getElementById('pve-api-token')?.value?.trim() || '';
+            const insecure_tls = Boolean(document.getElementById('pve-insecure-tls')?.checked);
+            await apiFetch('/api/v1/pve/config', {
+                method: 'POST',
+                body: JSON.stringify({ name: 'Home PVE 16GB', api_url, api_token, insecure_tls })
+            });
+            fetchPVEOverview();
+        });
+
+        // SQLite Online Hot Backup Download (1Panel pattern)
+        document.getElementById('backup-db-btn')?.addEventListener('click', async () => {
+            const res = await apiFetch('/api/v1/backup');
+            if (!res.ok) return;
+            const blob = await res.blob();
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `fleet-backup-${new Date().toISOString().slice(0, 10)}.db`;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            URL.revokeObjectURL(url);
+        });
+
+        // Free Resources Live HTTP Probe & Expiry Countdown
+        document.getElementById('probe-resources-btn')?.addEventListener('click', async () => {
+            const btn = document.getElementById('probe-resources-btn');
+            if (btn) btn.textContent = 'Probing...';
+            try {
+                const res = await apiFetch('/api/v1/resources/probe', { method: 'POST' });
+                if (res.ok) {
+                    const data = await res.json();
+                    const tableBody = document.getElementById('free-resources-table');
+                    if (tableBody && Array.isArray(data.items)) {
+                        tableBody.innerHTML = data.items.map(r => `
+                            <tr>
+                                <td class="border border-gray-700 p-2 font-semibold">${r.name}</td>
+                                <td class="border border-gray-700 p-2">${r.category}</td>
+                                <td class="border border-gray-700 p-2">
+                                    <span class="text-xs ${r.expired ? 'text-red-400' : 'text-green-400'}">${r.status}${r.remaining_days !== undefined ? ` (${r.remaining_days}d)` : ''}</span>
+                                </td>
+                                <td class="border border-gray-700 p-2 font-mono text-xs">${r.link ? (r.reachable ? `🟢 HTTP ${r.http_status} (${r.latency_ms}ms)` : `🔴 Unreachable`) : 'Local / No URL'}</td>
+                                <td class="border border-gray-700 p-2 text-xs text-gray-300">-</td>
+                                <td class="border border-gray-700 p-2">${r.link ? `<a href="${r.link}" target="_blank" class="text-blue-400 underline text-sm">Link</a>` : '-'}</td>
+                            </tr>
+                        `).join('');
+                    }
+                }
+            } finally {
+                if (btn) btn.textContent = '⚡ Probe All Links & Expiry';
+            }
+        });
+
+        // Initial load (5s interval since server aggregates metrics every 10s)
         fetchNodes();
-        setInterval(fetchNodes, 3000);
+        setInterval(fetchNodes, 5000);
     </script>
 </body>
 </html>
