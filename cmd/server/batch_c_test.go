@@ -129,10 +129,107 @@ func TestModalCloseHotkeysAndFreeResourcesScrollbarUI(t *testing.T) {
 		"scroll-resources-top",
 		"scroll-resources-bottom",
 		"✕ Close (Esc)",
+		"sync-notion-btn",
+		"notion-db-id",
+		"notion-save-sync-btn",
 	}
 	for _, marker := range requiredMarkers {
 		if !strings.Contains(html, marker) {
 			t.Fatalf("expected embedded web/index.html to contain %q", marker)
 		}
+	}
+}
+
+func TestNotionConfigNormalizationAndBidirectionalSync(t *testing.T) {
+	cp, _, adminPass := setupTestControlPlane(t)
+
+	// 1. Verify NormalizeNotionDatabaseID handles full Notion URLs with slugs and query params
+	gotID := NormalizeNotionDatabaseID("https://www.notion.so/wxm0394/Free-Resources-20261205aabbccddeeff001122334455?v=998877")
+	wantID := "20261205-aabb-ccdd-eeff-001122334455"
+	if gotID != wantID {
+		t.Fatalf("expected normalized Notion DB ID %q, got %q", wantID, gotID)
+	}
+
+	// 2. Spin up a mock Notion v1 API server
+	var queriedDBPath string
+	var createdPages int
+	mockNotion := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer ntn_test_secret_key_123456" {
+			http.Error(w, "unauthorized notion token", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/query") && r.Method == http.MethodPost {
+			queriedDBPath = r.URL.Path
+			bodyBytes, _ := io.ReadAll(r.Body)
+			// If querying full database (no filter), return 1 remote Notion page to test Pull -> SQLite
+			if !strings.Contains(string(bodyBytes), `"filter"`) {
+				_, _ = w.Write([]byte(`{
+					"results": [
+						{
+							"id": "page-remote-1",
+							"properties": {
+								"名称": {"type": "title", "title": [{"plain_text": "Notion Pulled VPS"}]},
+								"类别": {"select": {"name": "自有设备"}},
+								"状态": {"select": {"name": "正常"}},
+								"免费额度": {"rich_text": [{"plain_text": "2C2G 永久"}]},
+								"备注": {"rich_text": [{"plain_text": "从新 Database ID 拉取"}]},
+								"链接": {"url": "https://switched.cloud"}
+							}
+						}
+					]
+				}`))
+				return
+			}
+			// Filtered query by name -> return empty so Push creates page
+			_, _ = w.Write([]byte(`{"results": []}`))
+			return
+		}
+		if r.URL.Path == "/pages" && r.Method == http.MethodPost {
+			createdPages++
+			_, _ = w.Write([]byte(`{"id": "page-created-123"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer mockNotion.Close()
+	cp.notionBaseURL = mockNotion.URL
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/resources/notion-config", cp.handleNotionConfig)
+	mux.HandleFunc("POST /api/v1/resources/sync-notion", cp.handleNotionSync)
+	srv := httptest.NewServer(adminAuthMiddleware(cp, adminPass, false, mux))
+	defer srv.Close()
+
+	// 3. Trigger POST /api/v1/resources/sync-notion with inline new Database URL, API key, and direction="both"
+	syncPayload := `{
+		"resource_id": "all",
+		"database_id": "https://www.notion.so/wxm0394/Free-Resources-20261205aabbccddeeff001122334455?v=998877",
+		"api_key": "ntn_test_secret_key_123456",
+		"direction": "both"
+	}`
+	syncReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/resources/sync-notion", strings.NewReader(syncPayload))
+	syncReq.Header.Set("X-Admin-Key", adminPass)
+	syncResp, err := http.DefaultClient.Do(syncReq)
+	if err != nil || syncResp.StatusCode != 200 {
+		t.Fatalf("POST /api/v1/resources/sync-notion failed: err=%v status=%d", err, syncResp.StatusCode)
+	}
+	var syncRes struct {
+		Status     string `json:"status"`
+		DatabaseID string `json:"database_id"`
+		Pulled     int    `json:"pulled"`
+		Synced     int    `json:"synced"`
+		Created    int    `json:"created"`
+	}
+	if err := json.NewDecoder(syncResp.Body).Decode(&syncRes); err != nil {
+		t.Fatalf("decode sync response: %v", err)
+	}
+	syncResp.Body.Close()
+
+	if syncRes.Status != "synced" || syncRes.DatabaseID != wantID || syncRes.Pulled != 1 || syncRes.Synced < 17 {
+		t.Fatalf("unexpected sync result: %+v (queriedDBPath=%s)", syncRes, queriedDBPath)
+	}
+	if queriedDBPath != "/databases/"+wantID+"/query" {
+		t.Fatalf("expected Notion query against new database ID %s, got %s", wantID, queriedDBPath)
 	}
 }

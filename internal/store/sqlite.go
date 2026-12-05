@@ -68,6 +68,13 @@ type PVEConfigRecord struct {
 	UpdatedAt   int64  `json:"updated_at"`
 }
 
+type NotionConfigRecord struct {
+	ID         string `json:"id"`
+	DatabaseID string `json:"database_id"`
+	APIKey     string `json:"api_key"`
+	UpdatedAt  int64  `json:"updated_at"`
+}
+
 type DNSProviderRecord struct {
 	ID              string `json:"id"`
 	Name            string `json:"name"`
@@ -233,6 +240,13 @@ func NewSQLiteStore(dbPath string) (*Store, error) {
 		api_url TEXT NOT NULL,
 		encrypted_token TEXT NOT NULL,
 		insecure_tls INTEGER DEFAULT 1,
+		updated_at INTEGER NOT NULL
+	) WITHOUT ROWID;
+
+	CREATE TABLE IF NOT EXISTS notion_configs (
+		id TEXT PRIMARY KEY NOT NULL,
+		database_id TEXT NOT NULL,
+		encrypted_api_key TEXT NOT NULL,
 		updated_at INTEGER NOT NULL
 	) WITHOUT ROWID;
 	`
@@ -894,4 +908,77 @@ func (s *Store) GetPVEConfig() (*PVEConfigRecord, error) {
 func (s *Store) CreateHotBackup(destPath string) error {
 	_, err := s.db.Exec(`VACUUM INTO ?`, destPath)
 	return err
+}
+
+// SaveNotionConfig stores or updates the Notion Database ID and AES-256-GCM encrypted API Key.
+func (s *Store) SaveNotionConfig(databaseID, apiKey string) error {
+	existing, _ := s.GetNotionConfig()
+	dbIDToStore := strings.TrimSpace(databaseID)
+	if dbIDToStore == "" && existing != nil {
+		dbIDToStore = existing.DatabaseID
+	}
+	keyToStore := strings.TrimSpace(apiKey)
+	if (keyToStore == "" || strings.Contains(keyToStore, "...")) && existing != nil {
+		keyToStore = existing.APIKey
+	}
+	encKey, err := EncryptCredentials(keyToStore)
+	if err != nil {
+		return err
+	}
+	now := time.Now().Unix()
+
+	if existing != nil {
+		_, err = s.db.Exec(
+			`UPDATE notion_configs SET database_id = ?, encrypted_api_key = ?, updated_at = ? WHERE id = ?`,
+			dbIDToStore, encKey, now, existing.ID,
+		)
+		return err
+	}
+
+	id, err := uuid.NewV7()
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(
+		`INSERT INTO notion_configs (id, database_id, encrypted_api_key, updated_at) VALUES (?, ?, ?, ?)`,
+		id.String(), dbIDToStore, encKey, now,
+	)
+	return err
+}
+
+func (s *Store) GetNotionConfig() (*NotionConfigRecord, error) {
+	row := s.db.QueryRow(`SELECT id, database_id, encrypted_api_key, updated_at FROM notion_configs ORDER BY updated_at DESC LIMIT 1`)
+	var r NotionConfigRecord
+	var enc string
+	if err := row.Scan(&r.ID, &r.DatabaseID, &enc, &r.UpdatedAt); err != nil {
+		return nil, err
+	}
+	dec, err := DecryptCredentials(enc)
+	if err == nil {
+		r.APIKey = dec
+	} else {
+		r.APIKey = enc
+	}
+	return &r, nil
+}
+
+// UpsertFreeResourceByName updates an existing free resource matching name (case-insensitive) or inserts a new UUIDv7 record.
+func (s *Store) UpsertFreeResourceByName(name, category, status string, expiresAt *time.Time, quota, note, link string) (string, string, error) {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return "", "", errors.New("empty resource name")
+	}
+	var existingID string
+	err := s.db.QueryRow(`SELECT id FROM free_resources WHERE LOWER(name) = LOWER(?) LIMIT 1`, trimmed).Scan(&existingID)
+	if err == nil && existingID != "" {
+		if uErr := s.UpdateFreeResource(existingID, trimmed, category, status, expiresAt, quota, note, link); uErr != nil {
+			return "", "", uErr
+		}
+		return existingID, "updated", nil
+	}
+	newID, cErr := s.CreateFreeResource(trimmed, category, status, expiresAt, quota, note, link)
+	if cErr != nil {
+		return "", "", cErr
+	}
+	return newID, "created", nil
 }

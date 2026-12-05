@@ -350,14 +350,45 @@
             <!-- Fixed Modal Header -->
             <div class="flex flex-wrap justify-between items-center gap-3 border-b border-gray-700 pb-3 mb-3 shrink-0">
                 <div>
-                    <h2 class="text-xl font-bold">Free Resources (17 Seeded Assets + Live HTTP Prober)</h2>
+                    <h2 class="text-xl font-bold">Free Resources (17 Seeded Assets + Live HTTP Prober + Notion Sync)</h2>
                     <p class="text-xs text-gray-400 mt-0.5">Scroll with mouse wheel, scrollbar slider, or ▲/▼ buttons · Press <kbd class="px-1 bg-gray-700 rounded">Esc</kbd> to close.</p>
                 </div>
                 <div class="flex flex-wrap items-center gap-2">
                     <button id="scroll-resources-top" type="button" class="bg-gray-700 hover:bg-gray-600 text-gray-200 px-2.5 py-1.5 rounded text-xs font-medium" title="Scroll to top">▲ Top</button>
                     <button id="scroll-resources-bottom" type="button" class="bg-gray-700 hover:bg-gray-600 text-gray-200 px-2.5 py-1.5 rounded text-xs font-medium" title="Scroll to bottom">▼ Bottom</button>
+                    <button id="sync-notion-btn" type="button" class="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold px-3 py-1.5 rounded text-xs">🔄 Sync Notion</button>
                     <button id="probe-resources-btn" type="button" class="bg-blue-600 hover:bg-blue-500 text-white font-semibold px-3 py-1.5 rounded text-xs">⚡ Probe All Links &amp; Expiry</button>
                     <button id="close-free-resources-modal" data-modal-close type="button" class="bg-gray-700 hover:bg-red-600 text-white px-3 py-1.5 rounded text-sm font-semibold transition-colors">✕ Close (Esc)</button>
+                </div>
+            </div>
+
+            <!-- Notion Database ID & Bidirectional Sync Config Bar -->
+            <div id="notion-config-bar" class="bg-gray-900/80 border border-gray-700 rounded-lg p-3 mb-3 shrink-0 space-y-2">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span class="text-xs font-semibold text-emerald-400">Notion Database Sync (Supports new Database ID or full Notion URL · AES-256-GCM Encrypted)</span>
+                    <span id="notion-sync-status" class="text-xs font-mono text-gray-400">Checking Notion config...</span>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-4 gap-2 items-end">
+                    <div>
+                        <label class="block text-[11px] text-gray-400 mb-0.5">Notion Database ID / URL</label>
+                        <input id="notion-db-id" type="text" class="bg-gray-800 border border-gray-600 rounded w-full px-2.5 py-1.5 text-xs font-mono text-white" placeholder="Paste new Database ID or Notion URL">
+                    </div>
+                    <div>
+                        <label class="block text-[11px] text-gray-400 mb-0.5">Notion API Key (ntn_... / secret_...)</label>
+                        <input id="notion-api-key" type="password" class="bg-gray-800 border border-gray-600 rounded w-full px-2.5 py-1.5 text-xs font-mono text-white" placeholder="Leave blank if already saved">
+                    </div>
+                    <div>
+                        <label class="block text-[11px] text-gray-400 mb-0.5">Sync Direction</label>
+                        <select id="notion-sync-direction" class="bg-gray-800 border border-gray-600 rounded w-full px-2.5 py-1.5 text-xs text-white">
+                            <option value="both">双向同步 (Pull + Push)</option>
+                            <option value="pull">从 Notion 拉取 (Pull → 本地)</option>
+                            <option value="push">推送至 Notion (本地 → Push)</option>
+                        </select>
+                    </div>
+                    <div class="flex gap-2">
+                        <button id="notion-save-cfg-btn" type="button" class="bg-gray-700 hover:bg-gray-600 text-white font-semibold px-3 py-1.5 rounded text-xs">Save ID</button>
+                        <button id="notion-save-sync-btn" type="button" class="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold px-3 py-1.5 rounded text-xs flex-1">🔄 Save &amp; Sync Now</button>
+                    </div>
                 </div>
             </div>
 
@@ -550,6 +581,7 @@
                     fetchComposeStacks();
                 } else if (btn.id === 'tab-free-resources') {
                     document.getElementById('free-resources-modal').classList.remove('hidden');
+                    fetchNotionConfig();
                     fetchFreeResources();
                 }
             });
@@ -624,8 +656,9 @@
                     </td>
                     <td class="border-b border-gray-700/80 p-2.5 text-xs text-gray-200">${resource.quota || '-'}${probeBadge}</td>
                     <td class="border-b border-gray-700/80 p-2.5 text-xs text-gray-300 max-w-md">${resource.note || '-'}</td>
-                    <td class="border-b border-gray-700/80 p-2.5 whitespace-nowrap">
-                        ${resource.link ? `<a href="${resource.link}" target="_blank" rel="noopener" class="text-blue-400 hover:text-blue-300 underline text-xs font-medium">Open ↗</a>` : '-'}
+                    <td class="border-b border-gray-700/80 p-2.5 whitespace-nowrap space-x-2">
+                        ${resource.link ? `<a href="${resource.link}" target="_blank" rel="noopener" class="text-blue-400 hover:text-blue-300 underline text-xs font-medium">Open ↗</a>` : '<span class="text-gray-500">-</span>'}
+                        ${resource.id ? `<button type="button" onclick="syncSingleResourceToNotion('${resource.id}')" class="bg-gray-700 hover:bg-emerald-700 text-gray-200 px-1.5 py-0.5 rounded text-[11px]" title="Sync this item to Notion">🔄</button>` : ''}
                     </td>
                 `;
                 tableBody.appendChild(row);
@@ -1201,6 +1234,98 @@
             a.click();
             a.remove();
             URL.revokeObjectURL(url);
+        });
+
+        // Notion Config & Bidirectional Sync
+        async function fetchNotionConfig() {
+            try {
+                const res = await apiFetch('/api/v1/resources/notion-config');
+                if (!res.ok) return;
+                const data = await res.json();
+                const dbInput = document.getElementById('notion-db-id');
+                if (dbInput && data.database_id) {
+                    dbInput.value = data.database_id;
+                }
+                const statusEl = document.getElementById('notion-sync-status');
+                if (statusEl) {
+                    statusEl.textContent = data.configured
+                        ? `Ready · DB: ${data.database_id} · Key: ${data.api_key_masked || 'Saved'}`
+                        : `DB: ${data.database_id || 'Not set'} · Waiting for Notion API Key`;
+                }
+            } catch (err) {
+                console.error('Error fetching Notion config:', err);
+            }
+        }
+
+        async function runNotionSync(resourceId = 'all') {
+            const dbId = document.getElementById('notion-db-id')?.value?.trim() || '';
+            const apiKey = document.getElementById('notion-api-key')?.value?.trim() || '';
+            const direction = document.getElementById('notion-sync-direction')?.value || 'both';
+            const statusEl = document.getElementById('notion-sync-status');
+            const topBtn = document.getElementById('sync-notion-btn');
+            const barBtn = document.getElementById('notion-save-sync-btn');
+
+            if (statusEl) statusEl.textContent = 'Syncing with Notion...';
+            if (topBtn) topBtn.textContent = '🔄 Syncing...';
+            if (barBtn) barBtn.textContent = '🔄 Syncing...';
+
+            try {
+                const res = await apiFetch('/api/v1/resources/sync-notion', {
+                    method: 'POST',
+                    body: JSON.stringify({
+                        resource_id: resourceId,
+                        database_id: dbId,
+                        api_key: apiKey,
+                        direction
+                    })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    if (statusEl) statusEl.textContent = `Sync error: ${data.error || res.statusText}`;
+                    return;
+                }
+                if (apiKey) {
+                    document.getElementById('notion-api-key').value = '';
+                }
+                const failCount = Array.isArray(data.failed) ? data.failed.length : 0;
+                if (resourceId === 'all') {
+                    if (statusEl) {
+                        statusEl.textContent = `Synced! Pulled: ${data.pulled ?? 0} · Pushed: ${data.synced ?? 0} (new ${data.created ?? 0}, updated ${data.updated ?? 0})${failCount ? ` · Failed: ${failCount}` : ''}`;
+                    }
+                } else {
+                    if (statusEl) {
+                        statusEl.textContent = `Row ${data.action || 'synced'} -> Notion Page ${data.notion_page_id || ''}`;
+                    }
+                }
+                await fetchNotionConfig();
+                await fetchFreeResources();
+            } catch (err) {
+                if (statusEl) statusEl.textContent = `Sync failed: ${err.message || err}`;
+            } finally {
+                if (topBtn) topBtn.textContent = '🔄 Sync Notion';
+                if (barBtn) barBtn.textContent = '🔄 Save & Sync Now';
+            }
+        }
+
+        function syncSingleResourceToNotion(resourceId) {
+            runNotionSync(resourceId);
+        }
+
+        document.getElementById('sync-notion-btn')?.addEventListener('click', () => runNotionSync('all'));
+        document.getElementById('notion-save-sync-btn')?.addEventListener('click', () => runNotionSync('all'));
+        document.getElementById('notion-save-cfg-btn')?.addEventListener('click', async () => {
+            const database_id = document.getElementById('notion-db-id')?.value?.trim() || '';
+            const api_key = document.getElementById('notion-api-key')?.value?.trim() || '';
+            const statusEl = document.getElementById('notion-sync-status');
+            const res = await apiFetch('/api/v1/resources/notion-config', {
+                method: 'POST',
+                body: JSON.stringify({ database_id, api_key })
+            });
+            if (res.ok) {
+                if (api_key) document.getElementById('notion-api-key').value = '';
+                await fetchNotionConfig();
+                if (statusEl) statusEl.textContent = 'Notion Database ID & Key saved!';
+            }
         });
 
         // Free Resources Live HTTP Probe & Expiry Countdown (preserves Quota & Note!)
