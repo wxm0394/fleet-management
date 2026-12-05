@@ -1651,6 +1651,8 @@ type ResourceProbeItem struct {
 	Name          string `json:"name"`
 	Category      string `json:"category"`
 	Status        string `json:"status"`
+	Quota         string `json:"quota"`
+	Note          string `json:"note"`
 	Link          string `json:"link"`
 	HTTPStatus    int    `json:"http_status"`
 	LatencyMs     int64  `json:"latency_ms"`
@@ -1680,6 +1682,8 @@ func (cp *ControlPlane) handleProbeResources(w http.ResponseWriter, r *http.Requ
 				Name:     item.Name,
 				Category: item.Category,
 				Status:   item.Status,
+				Quota:    item.Quota,
+				Note:     item.Note,
 				Link:     item.Link,
 			}
 			if item.ExpiresAt > 0 {

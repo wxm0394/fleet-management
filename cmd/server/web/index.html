@@ -15,12 +15,36 @@
         .metric-value {
             font-variant-numeric: tabular-nums;
         }
+        /* Always-visible, high-contrast vertical & horizontal scrollbar (上下滑块) */
+        .custom-scrollbar {
+            scrollbar-width: auto;
+            scrollbar-color: #3b82f6 #0f172a;
+        }
+        .custom-scrollbar::-webkit-scrollbar {
+            width: 11px;
+            height: 11px;
+        }
+        .custom-scrollbar::-webkit-scrollbar-track {
+            background: #0f172a;
+            border-radius: 6px;
+        }
+        .custom-scrollbar::-webkit-scrollbar-thumb {
+            background: #475569;
+            border-radius: 6px;
+            border: 2px solid #0f172a;
+        }
+        .custom-scrollbar::-webkit-scrollbar-thumb:hover {
+            background: #3b82f6;
+        }
     </style>
 </head>
 <body class="bg-gray-900 text-white">
     <div class="container mx-auto p-4">
-        <div class="flex justify-between items-center mb-4">
-            <h1 class="text-2xl font-bold">Fleet Management Dashboard</h1>
+        <div class="flex flex-wrap justify-between items-center gap-3 mb-4">
+            <div class="flex items-center gap-3">
+                <h1 class="text-2xl font-bold">Fleet Management Dashboard</h1>
+                <span class="hidden sm:inline-flex items-center px-2 py-0.5 rounded text-xs font-mono bg-gray-800 text-gray-400 border border-gray-700">Tip: Press <kbd class="px-1.5 py-0.5 mx-1 bg-gray-700 text-gray-200 rounded">Esc</kbd> or click outside any modal to close</span>
+            </div>
             <div class="flex items-center gap-2">
                 <button id="backup-db-btn" class="bg-teal-700 hover:bg-teal-600 text-white font-semibold py-2 px-3 rounded text-sm">⬇ Backup SQLite</button>
                 <button id="generate-token" class="bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded">+ Generate New Node</button>
@@ -28,9 +52,9 @@
         </div>
 
         <!-- Tab Navigation -->
-        <div class="flex border-b border-gray-700 mb-4 gap-6 px-2 pb-1">
+        <div class="flex flex-wrap border-b border-gray-700 mb-4 gap-6 px-2 pb-1">
             <button id="tab-nodes" class="tab-btn active border-b-2 border-blue-600 text-blue-400 font-medium pb-2 px-1">Nodes</button>
-            <button id="tab-dns" class="tab-btn border-b-2 border-transparent text-gray-400 hover:text-gray-200 font-medium pb-2 px-1">DNS & ACME</button>
+            <button id="tab-dns" class="tab-btn border-b-2 border-transparent text-gray-400 hover:text-gray-200 font-medium pb-2 px-1">DNS &amp; ACME</button>
             <button id="tab-routes" class="tab-btn border-b-2 border-transparent text-gray-400 hover:text-gray-200 font-medium pb-2 px-1">Proxy Routes</button>
             <button id="tab-pve" class="tab-btn border-b-2 border-transparent text-gray-400 hover:text-gray-200 font-medium pb-2 px-1">Proxmox VE (16G Host)</button>
             <button id="tab-stacks" class="tab-btn border-b-2 border-transparent text-gray-400 hover:text-gray-200 font-medium pb-2 px-1">Docker Compose</button>
@@ -41,214 +65,331 @@
     </div>
 
     <!-- Terminal Modal -->
-    <div id="terminal-modal" class="fixed inset-0 bg-black bg-opacity-50 hidden flex items-center justify-center">
-        <div class="bg-gray-800 p-4 rounded-lg w-3/4 h-3/4">
-            <div class="flex justify-between items-center mb-2">
+    <div id="terminal-modal" class="modal-backdrop fixed inset-0 bg-black/70 hidden flex items-center justify-center z-50 p-4">
+        <div class="modal-card bg-gray-800 p-4 rounded-xl w-11/12 max-w-5xl h-4/5 flex flex-col border border-gray-700 shadow-2xl">
+            <div class="flex justify-between items-center mb-2 pb-2 border-b border-gray-700 shrink-0">
                 <h2 class="text-xl font-bold">WebSSH Terminal</h2>
-                <button id="close-terminal" class="text-gray-400 hover:text-white">&times;</button>
+                <button id="close-terminal" data-modal-close class="bg-gray-700 hover:bg-red-600 text-white px-3 py-1 rounded text-sm font-semibold transition-colors">✕ Close (Esc)</button>
             </div>
-            <div id="terminal" class="terminal"></div>
+            <div id="terminal" class="terminal flex-1 overflow-hidden rounded bg-black"></div>
         </div>
     </div>
 
     <!-- DNS & ACME Modal -->
-    <div id="dns-modal" class="fixed inset-0 bg-black bg-opacity-50 hidden flex items-center justify-center">
-        <div class="bg-gray-800 p-6 rounded-lg w-4/5 max-w-2xl h-auto">
-            <h2 class="text-2xl font-bold mb-4">DNS Providers</h2>
-            <div class="space-y-4">
+    <div id="dns-modal" class="modal-backdrop fixed inset-0 bg-black/70 hidden flex items-center justify-center z-40 p-4">
+        <div class="modal-card bg-gray-800 p-6 rounded-xl w-11/12 max-w-4xl max-h-[88vh] flex flex-col border border-gray-700 shadow-2xl">
+            <div class="flex justify-between items-center border-b border-gray-700 pb-3 mb-4 shrink-0">
                 <div>
-                    <label class="block text-sm font-medium mb-2">Provider Name</label>
-                    <input id="dns-name" type="text" class="bg-gray-700 border border-gray-600 rounded w-full p-2 text-white mb-2" placeholder="e.g., Cloudflare">
+                    <h2 class="text-xl font-bold">DNS Providers &amp; ACME Certificates</h2>
+                    <p class="text-xs text-gray-400 mt-0.5">Configure DNS API credentials and issue automated Let's Encrypt TLS certificates.</p>
                 </div>
-                <div>
-                    <label class="block text-sm font-medium mb-2">Provider Type</label>
-                    <select id="dns-type" class="bg-gray-700 border border-gray-600 rounded w-full p-2 text-white mb-4">
-                        <option value="cloudflare">Cloudflare</option>
-                        <option value="route53">Route53</option>
-                        <option value="digitalocean">DigitalOcean</option>
-                    </select>
+                <button data-modal-close class="bg-gray-700 hover:bg-red-600 text-white px-3 py-1.5 rounded text-sm font-semibold transition-colors">✕ Close (Esc)</button>
+            </div>
+
+            <div class="custom-scrollbar overflow-y-auto flex-1 pr-2 space-y-6">
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+                    <!-- Add DNS Provider -->
+                    <div class="bg-gray-900/70 border border-gray-700 rounded-lg p-4 space-y-3">
+                        <h3 class="text-base font-bold text-green-400">1. Add DNS Provider</h3>
+                        <div>
+                            <label class="block text-xs font-medium text-gray-300 mb-1">Provider Name</label>
+                            <input id="dns-name" type="text" class="bg-gray-800 border border-gray-600 rounded w-full p-2 text-sm text-white" placeholder="e.g., Cloudflare Main">
+                        </div>
+                        <div>
+                            <label class="block text-xs font-medium text-gray-300 mb-1">Provider Type</label>
+                            <select id="dns-type" class="bg-gray-800 border border-gray-600 rounded w-full p-2 text-sm text-white">
+                                <option value="cloudflare">Cloudflare</option>
+                                <option value="route53">Route53</option>
+                                <option value="digitalocean">DigitalOcean</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="block text-xs font-medium text-gray-300 mb-1">Credentials (JSON)</label>
+                            <textarea id="dns-creds" rows="3" class="bg-gray-800 border border-gray-600 rounded w-full p-2 text-xs font-mono text-white" placeholder='{"api_token": "cf_..."}'></textarea>
+                        </div>
+                        <button id="dns-add-btn" class="bg-green-600 hover:bg-green-500 text-white font-bold py-2 px-4 rounded text-sm w-full">Add Provider</button>
+                    </div>
+
+                    <!-- Issue ACME Certificate -->
+                    <div class="bg-gray-900/70 border border-gray-700 rounded-lg p-4 space-y-3">
+                        <h3 class="text-base font-bold text-purple-400">2. Issue ACME Certificate</h3>
+                        <div>
+                            <label class="block text-xs font-medium text-gray-300 mb-1">Domain</label>
+                            <input id="cert-domain" type="text" class="bg-gray-800 border border-gray-600 rounded w-full p-2 text-sm text-white" placeholder="panel.switched.cloud">
+                        </div>
+                        <div>
+                            <label class="block text-xs font-medium text-gray-300 mb-1">DNS Provider</label>
+                            <select id="cert-provider" class="bg-gray-800 border border-gray-600 rounded w-full p-2 text-sm text-white">
+                                <option value="">-- Add a DNS Provider first --</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="block text-xs font-medium text-gray-300 mb-1">ACME Environment</label>
+                            <select id="cert-env" class="bg-gray-800 border border-gray-600 rounded w-full p-2 text-sm text-white">
+                                <option value="staging">Staging (Test)</option>
+                                <option value="production">Production (Let's Encrypt)</option>
+                            </select>
+                        </div>
+                        <button id="cert-add-btn" class="bg-purple-600 hover:bg-purple-500 text-white font-bold py-2 px-4 rounded text-sm w-full">Issue Certificate</button>
+                    </div>
                 </div>
-                <div>
-                    <label class="block text-sm font-medium mb-2">Credentials (JSON)</label>
-                    <textarea id="dns-creds" rows="3" class="bg-gray-800 border border-gray-600 rounded w-full p-2 text-white mb-4"></textarea>
+
+                <!-- Saved Providers & Certificates Lists -->
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div class="bg-gray-900/50 border border-gray-700 rounded-lg p-3">
+                        <h4 class="text-xs font-bold uppercase text-gray-400 mb-2">Configured DNS Providers</h4>
+                        <div id="dns-providers-list" class="text-xs text-gray-300 space-y-1.5">Loading...</div>
+                    </div>
+                    <div class="bg-gray-900/50 border border-gray-700 rounded-lg p-3">
+                        <h4 class="text-xs font-bold uppercase text-gray-400 mb-2">Issued Certificates</h4>
+                        <div id="certificates-list" class="text-xs text-gray-300 space-y-1.5">Loading...</div>
+                    </div>
                 </div>
-                <button id="dns-add-btn" class="bg-green-600 hover:bg-green-700 text-white font-bold py-2 px-4 rounded">Add Provider</button>
+            </div>
+
+            <div class="flex justify-end border-t border-gray-700 pt-3 mt-4 shrink-0">
+                <button data-modal-close class="bg-gray-700 hover:bg-gray-600 text-white px-4 py-1.5 rounded text-sm">Close (Esc)</button>
             </div>
         </div>
     </div>
 
-    <!-- Certificates Modal -->
-    <div id="cert-modal" class="fixed inset-0 bg-black bg-opacity-50 hidden flex items-center justify-center">
-        <div class="bg-gray-800 p-6 rounded-lg w-4/5 max-w-2xl h-auto">
-            <h2 class="text-2xl font-bold mb-4">Certificates</h2>
-            <div class="space-y-4">
-                <div>
-                    <label class="block text-sm font-medium mb-2">Domain</label>
-                    <input id="cert-domain" type="text" class="bg-gray-700 border border-gray-600 rounded w-full p-2 text-white mb-2" placeholder="example.com">
-                </div>
-                <div>
-                    <label class="block text-sm font-medium mb-2">DNS Provider</label>
-                    <select id="cert-provider" class="bg-gray-700 border border-gray-600 rounded w-full p-2 text-white mb-4">
-                        <!-- Options populated dynamically -->
-                    </select>
-                </div>
-                <div>
-                    <label class="block text-sm font-medium mb-2">ACME Env</label>
-                    <select id="cert-env" class="bg-gray-700 border border-gray-600 rounded w-full p-2 text-white mb-4">
-                        <option value="">Auto</option>
-                        <option value="staging">Staging</option>
-                        <option value="production">Production</option>
-                    </select>
-                </div>
-                <button id="cert-add-btn" class="bg-purple-600 hover:bg-purple-700 text-white font-bold py-2 px-4 rounded">Issue Certificate</button>
+    <!-- Legacy Standalone Certificates Modal (kept for DOM compatibility) -->
+    <div id="cert-modal" class="modal-backdrop fixed inset-0 bg-black/70 hidden flex items-center justify-center z-40 p-4">
+        <div class="modal-card bg-gray-800 p-6 rounded-xl w-4/5 max-w-2xl max-h-[88vh] flex flex-col border border-gray-700">
+            <div class="flex justify-between items-center border-b border-gray-700 pb-3 mb-4 shrink-0">
+                <h2 class="text-xl font-bold">Certificates</h2>
+                <button data-modal-close class="bg-gray-700 hover:bg-red-600 text-white px-3 py-1 rounded text-sm font-semibold">✕ Close (Esc)</button>
             </div>
         </div>
     </div>
 
     <!-- Proxy Routes Modal -->
-    <div id="routes-modal" class="fixed inset-0 bg-black bg-opacity-50 hidden flex items-center justify-center">
-        <div class="bg-gray-800 p-6 rounded-lg w-4/5 max-w-2xl h-auto">
-            <h2 class="text-2xl font-bold mb-4">Proxy Routes</h2>
-            <div class="space-y-4">
+    <div id="routes-modal" class="modal-backdrop fixed inset-0 bg-black/70 hidden flex items-center justify-center z-40 p-4">
+        <div class="modal-card bg-gray-800 p-6 rounded-xl w-11/12 max-w-3xl max-h-[88vh] flex flex-col border border-gray-700 shadow-2xl">
+            <div class="flex justify-between items-center border-b border-gray-700 pb-3 mb-4 shrink-0">
                 <div>
-                    <label class="block text-sm font-medium mb-2">Node ID</label>
-                    <input id="route-node" type="text" class="bg-gray-700 border border-gray-600 rounded w-full p-2 text-white mb-2" placeholder="node-uuid">
+                    <h2 class="text-xl font-bold">Proxy Routes (Caddy Reverse Proxy Sync)</h2>
+                    <p class="text-xs text-gray-400 mt-0.5">Bind domains and TLS certificates to target nodes over the reversed Yamux tunnel.</p>
                 </div>
+                <button data-modal-close class="bg-gray-700 hover:bg-red-600 text-white px-3 py-1.5 rounded text-sm font-semibold transition-colors">✕ Close (Esc)</button>
+            </div>
+
+            <div class="custom-scrollbar overflow-y-auto flex-1 pr-2 space-y-4">
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-3 bg-gray-900/70 border border-gray-700 rounded-lg p-4">
+                    <div>
+                        <label class="block text-xs font-medium text-gray-300 mb-1">Target Node</label>
+                        <input id="route-node" list="route-nodes-datalist" type="text" class="bg-gray-800 border border-gray-600 rounded w-full p-2 text-sm text-white" placeholder="Select or paste node-uuid">
+                        <datalist id="route-nodes-datalist"></datalist>
+                    </div>
+                    <div>
+                        <label class="block text-xs font-medium text-gray-300 mb-1">Domain</label>
+                        <input id="route-domain" type="text" class="bg-gray-800 border border-gray-600 rounded w-full p-2 text-sm text-white" placeholder="app.example.com">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-medium text-gray-300 mb-1">Upstream</label>
+                        <input id="route-upstream" type="text" class="bg-gray-800 border border-gray-600 rounded w-full p-2 text-sm text-white" placeholder="http://127.0.0.1:8080">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-medium text-gray-300 mb-1">Certificate (Optional)</label>
+                        <select id="route-cert" class="bg-gray-800 border border-gray-600 rounded w-full p-2 text-sm text-white">
+                            <option value="">None (HTTP / Auto)</option>
+                        </select>
+                    </div>
+                    <div class="md:col-span-2 flex items-center justify-between pt-1">
+                        <span id="route-status-msg" class="text-xs text-gray-400"></span>
+                        <button id="route-add-btn" class="bg-orange-600 hover:bg-orange-500 text-white font-bold py-2 px-5 rounded text-sm">Add Route</button>
+                    </div>
+                </div>
+
                 <div>
-                    <label class="block text-sm font-medium mb-2">Domain</label>
-                    <input id="route-domain" type="text" class="bg-gray-700 border border-gray-600 rounded w-full p-2 text-white mb-2" placeholder="example.com">
+                    <h3 class="text-xs font-bold uppercase text-gray-400 mb-2">Configured Proxy Routes</h3>
+                    <div class="overflow-x-auto border border-gray-700 rounded-lg">
+                        <table class="w-full border-collapse text-xs">
+                            <thead>
+                                <tr class="bg-gray-900 text-gray-300">
+                                    <th class="border-b border-gray-700 p-2 text-left">Domain</th>
+                                    <th class="border-b border-gray-700 p-2 text-left">Node ID</th>
+                                    <th class="border-b border-gray-700 p-2 text-left">Upstream</th>
+                                    <th class="border-b border-gray-700 p-2 text-left">Sync Status</th>
+                                </tr>
+                            </thead>
+                            <tbody id="routes-table-body">
+                                <tr><td colspan="4" class="text-center p-3 text-gray-400">No proxy routes configured.</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
                 </div>
-                <div>
-                    <label class="block text-sm font-medium mb-2">Upstream</label>
-                    <input id="route-upstream" type="text" class="bg-gray-700 border border-gray-600 rounded w-full p-2 text-white mb-2" placeholder="http://localhost:8080">
-                </div>
-                <div>
-                    <label class="block text-sm font-medium mb-2">Certificate</label>
-                    <select id="route-cert" class="bg-gray-700 border border-gray-600 rounded w-full p-2 text-white mb-4">
-                        <!-- Options populated dynamically -->
-                    </select>
-                </div>
-                <button id="route-add-btn" class="bg-orange-600 hover:bg-orange-700 text-white font-bold py-2 px-4 rounded">Add Route</button>
+            </div>
+
+            <div class="flex justify-end border-t border-gray-700 pt-3 mt-4 shrink-0">
+                <button data-modal-close class="bg-gray-700 hover:bg-gray-600 text-white px-4 py-1.5 rounded text-sm">Close (Esc)</button>
             </div>
         </div>
     </div>
 
     <!-- Compose Stacks Modal -->
-    <div id="stacks-modal" class="fixed inset-0 bg-black bg-opacity-50 hidden flex items-center justify-center">
-        <div class="bg-gray-800 p-6 rounded-lg w-4/5 max-w-3xl h-auto">
-            <h2 class="text-2xl font-bold mb-4">Docker Compose Stacks</h2>
-            <div class="space-y-4">
+    <div id="stacks-modal" class="modal-backdrop fixed inset-0 bg-black/70 hidden flex items-center justify-center z-40 p-4">
+        <div class="modal-card bg-gray-800 p-6 rounded-xl w-11/12 max-w-3xl max-h-[88vh] flex flex-col border border-gray-700 shadow-2xl">
+            <div class="flex justify-between items-center border-b border-gray-700 pb-3 mb-4 shrink-0">
                 <div>
-                    <label class="block text-sm font-medium mb-2">Stack Name</label>
-                    <input id="stack-name" type="text" class="bg-gray-700 border border-gray-600 rounded w-full p-2 text-white mb-2" placeholder="my-stack">
+                    <h2 class="text-xl font-bold">Docker Compose Stacks</h2>
+                    <p class="text-xs text-gray-400 mt-0.5">Dispatch multi-container Docker Compose stacks over Yamux tunnel by tag or hostname.</p>
                 </div>
+                <button data-modal-close class="bg-gray-700 hover:bg-red-600 text-white px-3 py-1.5 rounded text-sm font-semibold transition-colors">✕ Close (Esc)</button>
+            </div>
+
+            <div class="custom-scrollbar overflow-y-auto flex-1 pr-2 space-y-4">
+                <div class="bg-gray-900/70 border border-gray-700 rounded-lg p-4 space-y-3">
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        <div>
+                            <label class="block text-xs font-medium text-gray-300 mb-1">Stack Name</label>
+                            <input id="stack-name" type="text" class="bg-gray-800 border border-gray-600 rounded w-full p-2 text-sm text-white" placeholder="my-stack">
+                        </div>
+                        <div>
+                            <label class="block text-xs font-medium text-gray-300 mb-1">Target Tag / Hostname ('all' for all online nodes)</label>
+                            <input id="stack-tag" type="text" class="bg-gray-800 border border-gray-600 rounded w-full p-2 text-sm text-white" placeholder="all">
+                        </div>
+                    </div>
+                    <div>
+                        <label class="block text-xs font-medium text-gray-300 mb-1">YAML Content</label>
+                        <textarea id="stack-yaml" rows="6" class="bg-gray-800 border border-gray-600 rounded w-full p-2 text-xs font-mono text-white custom-scrollbar" placeholder="services:&#10;  nginx:&#10;    image: nginx:alpine&#10;    ports:&#10;      - '8081:80'"></textarea>
+                    </div>
+                    <div class="flex items-center justify-between gap-3">
+                        <span id="stack-deploy-status" class="text-xs text-gray-400"></span>
+                        <button id="stack-deploy-btn" class="bg-teal-600 hover:bg-teal-500 text-white font-bold py-2 px-6 rounded text-sm">Deploy Stack</button>
+                    </div>
+                </div>
+
                 <div>
-                    <label class="block text-sm font-medium mb-2">Target Tag / Hostname (leave blank or 'all' for all online nodes)</label>
-                    <input id="stack-tag" type="text" class="bg-gray-700 border border-gray-600 rounded w-full p-2 text-white mb-2" placeholder="all">
+                    <h3 class="text-xs font-bold uppercase text-gray-400 mb-2">Deployed / Recorded Stacks</h3>
+                    <div id="stacks-list-container" class="space-y-2 text-xs"></div>
                 </div>
-                <div>
-                    <label class="block text-sm font-medium mb-2">YAML Content</label>
-                    <textarea id="stack-yaml" rows="5" class="bg-gray-800 border border-gray-600 rounded w-full p-2 text-white mb-4" style="height: 200px;"></textarea>
-                </div>
-                <button id="stack-deploy-btn" class="bg-teal-600 hover:bg-teal-700 text-white font-bold py-2 px-4 rounded w-full">Deploy Stack</button>
+            </div>
+
+            <div class="flex justify-end border-t border-gray-700 pt-3 mt-4 shrink-0">
+                <button data-modal-close class="bg-gray-700 hover:bg-gray-600 text-white px-4 py-1.5 rounded text-sm">Close (Esc)</button>
             </div>
         </div>
     </div>
 
     <!-- Proxmox VE Native Management Modal -->
-    <div id="pve-modal" class="fixed inset-0 bg-black bg-opacity-60 hidden flex items-center justify-center z-40">
-        <div class="bg-gray-800 p-6 rounded-lg w-11/12 max-w-5xl max-h-[88vh] overflow-y-auto space-y-5 border border-gray-700">
-            <div class="flex justify-between items-center border-b border-gray-700 pb-3">
+    <div id="pve-modal" class="modal-backdrop fixed inset-0 bg-black/70 hidden flex items-center justify-center z-40 p-4">
+        <div class="modal-card bg-gray-800 p-6 rounded-xl w-11/12 max-w-5xl max-h-[88vh] flex flex-col border border-gray-700 shadow-2xl">
+            <div class="flex justify-between items-center border-b border-gray-700 pb-3 mb-4 shrink-0">
                 <div>
                     <h2 class="text-xl font-bold text-white">Proxmox VE Native Control (16GB Home Host · LXC &amp; QEMU)</h2>
                     <p class="text-xs text-gray-400 mt-0.5">Direct /api2/json integration via PVEAPIToken — manage all LXC containers and QEMU VMs without installing per-guest agents.</p>
                 </div>
-                <button id="close-pve-modal" class="bg-gray-700 hover:bg-gray-600 text-white px-3 py-1.5 rounded text-sm">Close</button>
+                <button id="close-pve-modal" data-modal-close class="bg-gray-700 hover:bg-red-600 text-white px-3 py-1.5 rounded text-sm font-semibold transition-colors">✕ Close (Esc)</button>
             </div>
 
-            <!-- PVE API Connection Settings -->
-            <div class="bg-gray-900/80 border border-gray-700 rounded-lg p-4 space-y-3">
-                <div class="flex flex-wrap items-center justify-between gap-2">
-                    <span class="text-sm font-semibold text-teal-400">PVE API Connection (AES-256-GCM Encrypted at Rest)</span>
-                    <span id="pve-config-status" class="text-xs font-mono text-gray-400">Checking...</span>
+            <div class="custom-scrollbar overflow-y-auto flex-1 pr-2 space-y-5">
+                <!-- PVE API Connection Settings -->
+                <div class="bg-gray-900/80 border border-gray-700 rounded-lg p-4 space-y-3">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <span class="text-sm font-semibold text-teal-400">PVE API Connection (AES-256-GCM Encrypted at Rest)</span>
+                        <span id="pve-config-status" class="text-xs font-mono text-gray-400">Checking...</span>
+                    </div>
+                    <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+                        <div>
+                            <label class="block text-xs text-gray-400 mb-1">PVE API URL</label>
+                            <input id="pve-api-url" type="text" class="bg-gray-800 border border-gray-600 rounded w-full p-2 text-xs font-mono text-white" placeholder="https://192.168.71.200:8006">
+                        </div>
+                        <div>
+                            <label class="block text-xs text-gray-400 mb-1">PVE API Token (user@pam!tokenid=secret)</label>
+                            <input id="pve-api-token" type="password" class="bg-gray-800 border border-gray-600 rounded w-full p-2 text-xs font-mono text-white" placeholder="root@pam!fleet=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx">
+                        </div>
+                        <div class="flex items-end gap-3">
+                            <label class="inline-flex items-center gap-1.5 text-xs text-gray-300 mb-2 cursor-pointer">
+                                <input id="pve-insecure-tls" type="checkbox" checked class="accent-teal-500">
+                                <span>Allow Self-Signed TLS (:8006)</span>
+                            </label>
+                            <button id="pve-save-btn" class="bg-teal-600 hover:bg-teal-500 text-white font-semibold py-2 px-4 rounded text-xs ml-auto">Save &amp; Refresh PVE</button>
+                        </div>
+                    </div>
                 </div>
-                <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
-                    <div>
-                        <label class="block text-xs text-gray-400 mb-1">PVE API URL</label>
-                        <input id="pve-api-url" type="text" class="bg-gray-800 border border-gray-600 rounded w-full p-2 text-xs font-mono text-white" placeholder="https://127.0.0.1:8006">
-                    </div>
-                    <div>
-                        <label class="block text-xs text-gray-400 mb-1">PVE API Token (user@pam!tokenid=secret)</label>
-                        <input id="pve-api-token" type="password" class="bg-gray-800 border border-gray-600 rounded w-full p-2 text-xs font-mono text-white" placeholder="root@pam!fleet=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx">
-                    </div>
-                    <div class="flex items-end gap-3">
-                        <label class="inline-flex items-center gap-1.5 text-xs text-gray-300 mb-2 cursor-pointer">
-                            <input id="pve-insecure-tls" type="checkbox" checked class="accent-teal-500">
-                            <span>Allow Self-Signed TLS (:8006)</span>
-                        </label>
-                        <button id="pve-save-btn" class="bg-teal-600 hover:bg-teal-500 text-white font-semibold py-2 px-4 rounded text-xs ml-auto">Save &amp; Refresh PVE</button>
+
+                <!-- PVE Host 16GB RAM Budget Summary -->
+                <div id="pve-hosts-summary" class="grid grid-cols-1 gap-3"></div>
+
+                <!-- PVE LXC & QEMU Guests Table -->
+                <div>
+                    <h3 class="text-sm font-bold text-gray-200 mb-2">LXC Containers &amp; QEMU Virtual Machines</h3>
+                    <div class="overflow-x-auto border border-gray-700 rounded-lg">
+                        <table class="w-full border-collapse text-xs">
+                            <thead>
+                                <tr class="bg-gray-900 text-gray-300">
+                                    <th class="border border-gray-700 p-2 text-left">VMID</th>
+                                    <th class="border border-gray-700 p-2 text-left">Type</th>
+                                    <th class="border border-gray-700 p-2 text-left">Name</th>
+                                    <th class="border border-gray-700 p-2 text-left">Node</th>
+                                    <th class="border border-gray-700 p-2 text-left">Status</th>
+                                    <th class="border border-gray-700 p-2 text-left">CPU</th>
+                                    <th class="border border-gray-700 p-2 text-left">Memory (Used / Max)</th>
+                                    <th class="border border-gray-700 p-2 text-left">Disk</th>
+                                    <th class="border border-gray-700 p-2 text-left">Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody id="pve-guests-table">
+                                <tr><td colspan="9" class="text-center p-4 text-gray-400">Configure PVE API URL and Token above to load LXC/QEMU guests.</td></tr>
+                            </tbody>
+                        </table>
                     </div>
                 </div>
             </div>
 
-            <!-- PVE Host 16GB RAM Budget Summary -->
-            <div id="pve-hosts-summary" class="grid grid-cols-1 gap-3"></div>
-
-            <!-- PVE LXC & QEMU Guests Table -->
-            <div>
-                <h3 class="text-sm font-bold text-gray-200 mb-2">LXC Containers &amp; QEMU Virtual Machines</h3>
-                <div class="overflow-x-auto">
-                    <table class="w-full border-collapse text-xs">
-                        <thead>
-                            <tr class="bg-gray-900 text-gray-300">
-                                <th class="border border-gray-700 p-2 text-left">VMID</th>
-                                <th class="border border-gray-700 p-2 text-left">Type</th>
-                                <th class="border border-gray-700 p-2 text-left">Name</th>
-                                <th class="border border-gray-700 p-2 text-left">Node</th>
-                                <th class="border border-gray-700 p-2 text-left">Status</th>
-                                <th class="border border-gray-700 p-2 text-left">CPU</th>
-                                <th class="border border-gray-700 p-2 text-left">Memory (Used / Max)</th>
-                                <th class="border border-gray-700 p-2 text-left">Disk</th>
-                                <th class="border border-gray-700 p-2 text-left">Actions</th>
-                            </tr>
-                        </thead>
-                        <tbody id="pve-guests-table">
-                            <tr><td colspan="9" class="text-center p-4 text-gray-400">Configure PVE API URL and Token above to load LXC/QEMU guests.</td></tr>
-                        </tbody>
-                    </table>
-                </div>
+            <div class="flex justify-end border-t border-gray-700 pt-3 mt-4 shrink-0">
+                <button data-modal-close class="bg-gray-700 hover:bg-gray-600 text-white px-4 py-1.5 rounded text-sm">Close (Esc)</button>
             </div>
         </div>
     </div>
 
-    <!-- Free Resources Modal -->
-    <div id="free-resources-modal" class="fixed inset-0 bg-black bg-opacity-50 hidden flex items-center justify-center">
-        <div class="bg-gray-800 p-6 rounded-lg w-4/5 max-w-3xl h-auto">
-            <div class="space-y-4">
-                <div class="flex justify-between items-center">
+    <!-- Free Resources Modal (with explicit vertical scrollbar + quick jump buttons + sticky header/footer) -->
+    <div id="free-resources-modal" class="modal-backdrop fixed inset-0 bg-black/70 hidden flex items-center justify-center z-40 p-4">
+        <div class="modal-card bg-gray-800 p-6 rounded-xl w-11/12 max-w-6xl max-h-[88vh] flex flex-col border border-gray-700 shadow-2xl">
+            <!-- Fixed Modal Header -->
+            <div class="flex flex-wrap justify-between items-center gap-3 border-b border-gray-700 pb-3 mb-3 shrink-0">
+                <div>
                     <h2 class="text-xl font-bold">Free Resources (17 Seeded Assets + Live HTTP Prober)</h2>
-                    <button id="probe-resources-btn" class="bg-blue-600 hover:bg-blue-500 text-white font-semibold px-3 py-1.5 rounded text-xs">⚡ Probe All Links &amp; Expiry</button>
+                    <p class="text-xs text-gray-400 mt-0.5">Scroll with mouse wheel, scrollbar slider, or ▲/▼ buttons · Press <kbd class="px-1 bg-gray-700 rounded">Esc</kbd> to close.</p>
                 </div>
-                <div>
-                    <table class="w-full border-collapse">
-                        <thead>
-                            <tr>
-                                <th class="border border-gray-700 p-2">Name</th>
-                                <th class="border border-gray-700 p-2">Category</th>
-                                <th class="border border-gray-700 p-2">Status</th>
-                                <th class="border border-gray-700 p-2">Quota</th>
-                                <th class="border border-gray-700 p-2">Note</th>
-                                <th class="border border-gray-700 p-2">Link</th>
-                            </tr>
-                        </thead>
-                        <tbody id="free-resources-table">
-                            <!-- Resources will be listed here -->
-                        </tbody>
-                    </table>
+                <div class="flex flex-wrap items-center gap-2">
+                    <button id="scroll-resources-top" type="button" class="bg-gray-700 hover:bg-gray-600 text-gray-200 px-2.5 py-1.5 rounded text-xs font-medium" title="Scroll to top">▲ Top</button>
+                    <button id="scroll-resources-bottom" type="button" class="bg-gray-700 hover:bg-gray-600 text-gray-200 px-2.5 py-1.5 rounded text-xs font-medium" title="Scroll to bottom">▼ Bottom</button>
+                    <button id="probe-resources-btn" type="button" class="bg-blue-600 hover:bg-blue-500 text-white font-semibold px-3 py-1.5 rounded text-xs">⚡ Probe All Links &amp; Expiry</button>
+                    <button id="close-free-resources-modal" data-modal-close type="button" class="bg-gray-700 hover:bg-red-600 text-white px-3 py-1.5 rounded text-sm font-semibold transition-colors">✕ Close (Esc)</button>
                 </div>
-                <div>
-                    <button id="close-free-resources-modal" class="bg-red-500 text-white px-4 py-2 rounded">Close</button>
-                </div>
+            </div>
+
+            <!-- Filter Bar -->
+            <div class="flex flex-wrap items-center justify-between gap-3 mb-3 shrink-0">
+                <input id="free-resources-search" type="text" class="bg-gray-900 border border-gray-700 rounded px-3 py-1.5 text-xs text-white w-full sm:w-72" placeholder="Search name, category, quota, note...">
+                <span id="free-resources-count" class="text-xs text-gray-400 font-mono">Showing all resources</span>
+            </div>
+
+            <!-- Dedicated Scrollable Table Wrapper (上下滑块) -->
+            <div id="free-resources-scroll" class="custom-scrollbar overflow-y-scroll flex-1 max-h-[62vh] border border-gray-700 rounded-lg bg-gray-900/40">
+                <table class="w-full border-collapse text-sm">
+                    <thead class="sticky top-0 bg-gray-900 z-10 shadow">
+                        <tr class="text-left text-xs uppercase text-gray-300">
+                            <th class="border-b border-gray-700 p-2.5">Name</th>
+                            <th class="border-b border-gray-700 p-2.5">Category</th>
+                            <th class="border-b border-gray-700 p-2.5">Status</th>
+                            <th class="border-b border-gray-700 p-2.5">Quota / Probe</th>
+                            <th class="border-b border-gray-700 p-2.5">Note</th>
+                            <th class="border-b border-gray-700 p-2.5">Link</th>
+                        </tr>
+                    </thead>
+                    <tbody id="free-resources-table">
+                        <!-- Resources will be listed here -->
+                    </tbody>
+                </table>
+            </div>
+
+            <!-- Fixed Modal Footer -->
+            <div class="flex justify-between items-center border-t border-gray-700 pt-3 mt-3 shrink-0">
+                <span class="text-xs text-gray-400">Tip: Drag the right-side scrollbar slider or use mouse wheel to browse all rows.</span>
+                <button data-modal-close type="button" class="bg-gray-700 hover:bg-gray-600 text-white px-4 py-1.5 rounded text-sm">Close (Esc)</button>
             </div>
         </div>
     </div>
@@ -256,6 +397,8 @@
     <script>
         // Admin Key storage and fetch wrapper
         let adminKey = sessionStorage.getItem('adminKey');
+        let cachedNodes = [];
+        let cachedResources = [];
 
         function getAdminKey() {
             if (!adminKey) {
@@ -291,12 +434,97 @@
             return response;
         }
 
-        // Tab navigation
+        // Tab navigation & unified modal dismissal
         const tabBtns = document.querySelectorAll('.tab-btn');
         const nodesContainer = document.getElementById('nodes-container');
+        const MODAL_IDS = [
+            'terminal-modal',
+            'dns-modal',
+            'cert-modal',
+            'routes-modal',
+            'pve-modal',
+            'stacks-modal',
+            'free-resources-modal'
+        ];
+
+        function activateNodesTabStyle() {
+            tabBtns.forEach(b => {
+                b.classList.remove('border-blue-600', 'text-blue-400', 'active');
+                b.classList.add('border-transparent', 'text-gray-400');
+            });
+            const nodesTab = document.getElementById('tab-nodes');
+            if (nodesTab) {
+                nodesTab.classList.remove('border-transparent', 'text-gray-400');
+                nodesTab.classList.add('border-blue-600', 'text-blue-400', 'active');
+            }
+        }
+
+        function closeAllModals() {
+            if (socket) {
+                socket.close();
+                socket = null;
+            }
+            MODAL_IDS.forEach(id => {
+                document.getElementById(id)?.classList.add('hidden');
+            });
+            document.getElementById('fleet-install-dialog')?.remove();
+            document.getElementById('fleet-error-dialog')?.remove();
+            activateNodesTabStyle();
+        }
+
+        // 1. Wire all [data-modal-close] buttons across every modal
+        document.querySelectorAll('[data-modal-close]').forEach(btn => {
+            btn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                closeAllModals();
+            });
+        });
+
+        // 2. Wire click-outside backdrop dismissal on all .modal-backdrop overlays
+        document.querySelectorAll('.modal-backdrop').forEach(backdrop => {
+            backdrop.addEventListener('click', (e) => {
+                if (e.target === backdrop) {
+                    closeAllModals();
+                }
+            });
+        });
+
+        // 3. Wire global Escape (Esc) hotkey to close any open modal immediately
+        window.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') {
+                const anyOpen = MODAL_IDS.some(id => {
+                    const el = document.getElementById(id);
+                    return el && !el.classList.contains('hidden');
+                }) || document.getElementById('fleet-install-dialog') || document.getElementById('fleet-error-dialog');
+                if (anyOpen) {
+                    e.preventDefault();
+                    closeAllModals();
+                }
+            }
+        });
 
         tabBtns.forEach(btn => {
             btn.addEventListener('click', () => {
+                const tabToModal = {
+                    'tab-dns': 'dns-modal',
+                    'tab-routes': 'routes-modal',
+                    'tab-pve': 'pve-modal',
+                    'tab-stacks': 'stacks-modal',
+                    'tab-free-resources': 'free-resources-modal'
+                };
+                const targetModalId = tabToModal[btn.id];
+                if (targetModalId) {
+                    const targetEl = document.getElementById(targetModalId);
+                    // Clicking the already-open tab toggles the modal closed
+                    if (targetEl && !targetEl.classList.contains('hidden')) {
+                        closeAllModals();
+                        return;
+                    }
+                }
+
+                // Hide all modals first
+                MODAL_IDS.forEach(id => document.getElementById(id)?.classList.add('hidden'));
+
                 // Update active tab styling
                 tabBtns.forEach(b => {
                     b.classList.remove('border-blue-600', 'text-blue-400', 'active');
@@ -305,24 +533,15 @@
                 btn.classList.remove('border-transparent', 'text-gray-400');
                 btn.classList.add('border-blue-600', 'text-blue-400', 'active');
 
-                // Hide all modals first
-                document.getElementById('dns-modal').classList.add('hidden');
-                document.getElementById('cert-modal').classList.add('hidden');
-                document.getElementById('routes-modal').classList.add('hidden');
-                document.getElementById('pve-modal').classList.add('hidden');
-                document.getElementById('stacks-modal').classList.add('hidden');
-                document.getElementById('free-resources-modal').classList.add('hidden');
-
                 if (btn.id === 'tab-nodes') {
                     fetchNodes();
                 } else if (btn.id === 'tab-pve') {
                     document.getElementById('pve-modal').classList.remove('hidden');
                     fetchPVEOverview();
-                } else if (false) {
-                    fetchNodes();
                 } else if (btn.id === 'tab-dns') {
                     document.getElementById('dns-modal').classList.remove('hidden');
                     fetchDNSProviders();
+                    fetchCertificates();
                 } else if (btn.id === 'tab-routes') {
                     document.getElementById('routes-modal').classList.remove('hidden');
                     fetchProxyRoutes();
@@ -336,13 +555,26 @@
             });
         });
 
+        // Free Resources scroll helpers & filtering
+        document.getElementById('scroll-resources-top')?.addEventListener('click', () => {
+            document.getElementById('free-resources-scroll')?.scrollTo({ top: 0, behavior: 'smooth' });
+        });
+        document.getElementById('scroll-resources-bottom')?.addEventListener('click', () => {
+            const el = document.getElementById('free-resources-scroll');
+            if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+        });
+        document.getElementById('free-resources-search')?.addEventListener('input', () => {
+            renderFreeResources(cachedResources);
+        });
+
         // Fetch Free Resources
         async function fetchFreeResources() {
             try {
                 const response = await apiFetch('/api/v1/resources');
                 if (!response.ok) return;
                 const resources = await response.json();
-                renderFreeResources(resources);
+                cachedResources = Array.isArray(resources) ? resources : [];
+                renderFreeResources(cachedResources);
             } catch (error) {
                 console.error('Error fetching free resources:', error);
             }
@@ -351,27 +583,49 @@
         // Render Free Resources
         function renderFreeResources(resources) {
             const tableBody = document.getElementById('free-resources-table');
+            const countEl = document.getElementById('free-resources-count');
+            const query = (document.getElementById('free-resources-search')?.value || '').trim().toLowerCase();
             tableBody.innerHTML = '';
 
-            if (!resources || resources.length === 0) {
-                tableBody.innerHTML = '<tr><td colspan="6" class="text-center p-4 text-gray-400">No free resources available</td></tr>';
+            const list = (resources || []).filter(r => {
+                if (!query) return true;
+                const hay = `${r.name || ''} ${r.category || ''} ${r.status || ''} ${r.quota || ''} ${r.note || ''}`.toLowerCase();
+                return hay.includes(query);
+            });
+
+            if (countEl) {
+                countEl.textContent = `Showing ${list.length} of ${(resources || []).length} resources`;
+            }
+
+            if (list.length === 0) {
+                tableBody.innerHTML = '<tr><td colspan="6" class="text-center p-4 text-gray-400">No matching free resources</td></tr>';
                 return;
             }
 
-            resources.forEach(resource => {
+            list.forEach(resource => {
+                const isOk = resource.status === 'active' || resource.status === '正常';
+                const statusBadgeClass = isOk && !resource.expired
+                    ? 'bg-green-900/60 text-green-300 border border-green-700/50'
+                    : (resource.status === '待续' || resource.status === '待领'
+                        ? 'bg-amber-900/60 text-amber-300 border border-amber-700/50'
+                        : 'bg-red-900/60 text-red-300 border border-red-700/50');
+                const probeBadge = resource.http_status !== undefined
+                    ? `<div class="mt-1 font-mono text-xs ${resource.reachable ? 'text-emerald-400' : 'text-red-400'}">${resource.link ? (resource.reachable ? `🟢 HTTP ${resource.http_status} (${resource.latency_ms}ms)` : '🔴 Unreachable') : 'Local / No URL'}</div>`
+                    : '';
                 const row = document.createElement('tr');
+                row.className = 'hover:bg-gray-800/70 transition-colors';
                 row.innerHTML = `
-                    <td class="border border-gray-700 p-2">${resource.name}</td>
-                    <td class="border border-gray-700 p-2">${resource.category}</td>
-                    <td class="border border-gray-700 p-2">
-                        <span class="text-sm ${resource.status === 'active' ? 'text-green-400' : 'text-red-400'}">
-                            ${resource.status}
+                    <td class="border-b border-gray-700/80 p-2.5 font-semibold text-white whitespace-nowrap">${resource.name}</td>
+                    <td class="border-b border-gray-700/80 p-2.5 text-xs text-gray-300 whitespace-nowrap">${resource.category}</td>
+                    <td class="border-b border-gray-700/80 p-2.5 whitespace-nowrap">
+                        <span class="px-2 py-0.5 rounded text-xs font-medium ${statusBadgeClass}">
+                            ${resource.status}${resource.remaining_days !== undefined ? ` (${resource.remaining_days}d)` : ''}
                         </span>
                     </td>
-                    <td class="border border-gray-700 p-2">${resource.quota}</td>
-                    <td class="border border-gray-700 p-2">${resource.note || '-'}</td>
-                    <td class="border border-gray-700 p-2">
-                        ${resource.link ? `<a href="${resource.link}" target="_blank" class="text-blue-400 underline text-sm">Link</a>` : '-'}
+                    <td class="border-b border-gray-700/80 p-2.5 text-xs text-gray-200">${resource.quota || '-'}${probeBadge}</td>
+                    <td class="border-b border-gray-700/80 p-2.5 text-xs text-gray-300 max-w-md">${resource.note || '-'}</td>
+                    <td class="border-b border-gray-700/80 p-2.5 whitespace-nowrap">
+                        ${resource.link ? `<a href="${resource.link}" target="_blank" rel="noopener" class="text-blue-400 hover:text-blue-300 underline text-xs font-medium">Open ↗</a>` : '-'}
                     </td>
                 `;
                 tableBody.appendChild(row);
@@ -380,22 +634,22 @@
 
         // Node card template - fixed layout with proper metrics
         const nodeTemplate = (node) => {
-            // Safely handle tags - node.tags could be string from JSON, array, or undefined
             let tagsHTML = '';
             if (node.tags && Array.isArray(node.tags) && node.tags.length > 0) {
-                tagsHTML = node.tags.map(t => `<span class="text-xxs bg-gray-600 rounded px-1 py-0.5">${t}</span>`).join('');
+                tagsHTML = node.tags.map(t => `<span class="text-xs bg-gray-700 text-gray-200 rounded px-1.5 py-0.5">${t}</span>`).join('');
             } else if (typeof node.tags === 'string' && node.tags.length > 0) {
                 try {
                     const parsedTags = JSON.parse(node.tags);
                     if (Array.isArray(parsedTags) && parsedTags.length > 0) {
-                        tagsHTML = parsedTags.map(t => `<span class="text-xxs bg-gray-600 rounded px-1 py-0.5">${t}</span>`).join('');
+                        tagsHTML = parsedTags.map(t => `<span class="text-xs bg-gray-700 text-gray-200 rounded px-1.5 py-0.5">${t}</span>`).join('');
+                    } else {
+                        tagsHTML = '<span class="text-gray-500 text-xs">none</span>';
                     }
                 } catch(e) {
-                    // If parsing fails, show as plain string
-                    tagsHTML = `<span class="text-xxs bg-gray-600 rounded px-1 py-0.5">${node.tags}</span>`;
+                    tagsHTML = `<span class="text-xs bg-gray-700 text-gray-200 rounded px-1.5 py-0.5">${node.tags}</span>`;
                 }
             } else {
-                tagsHTML = '<span class="text-gray-500">none</span>';
+                tagsHTML = '<span class="text-gray-500 text-xs">none</span>';
             }
 
             const statusColor = node.online ? 'bg-green-500' : 'bg-red-500';
@@ -425,10 +679,10 @@
             const memSpark = buildSparkline(history, 'mem_percent', '#22c55e');
 
             return `
-                <div class="bg-gray-800 p-4 rounded-lg shadow-lg hover:shadow-xl transition-shadow">
+                <div class="bg-gray-800 p-4 rounded-lg shadow-lg hover:shadow-xl transition-shadow border border-gray-700/70">
                     <div class="flex justify-between items-center mb-2">
                         <h2 class="text-lg font-bold truncate" title="${node.hostname}">${node.hostname}</h2>
-                        <span class="text-xs text-gray-500 truncate" title="${node.id}">${node.id.substring(0, 8)}...</span>
+                        <span class="text-xs text-gray-500 font-mono truncate cursor-pointer" title="Click to copy full UUID: ${node.id}" onclick="navigator.clipboard?.writeText('${node.id}')">${node.id.substring(0, 8)}...</span>
                     </div>
                     <div class="text-sm text-gray-400 mb-2 flex justify-between">
                         <span>${node.os}/${node.arch}</span>
@@ -475,8 +729,8 @@
                             ${tagsHTML}
                         </div>
                     </div>
-                    <button class="bg-purple-600 hover:bg-purple-700 text-white font-bold py-1 px-3 rounded text-sm w-full" onclick="openTerminal('${node.id}')">WebSSH Terminal</button>
-                    <button class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-1 px-3 rounded text-sm w-full mt-1" onclick="editNodeTags('${node.id}', '${JSON.stringify(node.tags || [])}')">Edit Tags</button>
+                    <button class="bg-purple-600 hover:bg-purple-700 text-white font-bold py-1.5 px-3 rounded text-sm w-full" onclick="openTerminal('${node.id}')">WebSSH Terminal</button>
+                    <button class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-1.5 px-3 rounded text-sm w-full mt-1.5" onclick='editNodeTags("${node.id}", ${JSON.stringify(node.tags || [])})'>Edit Tags</button>
                 </div>
             `;
         };
@@ -487,7 +741,12 @@
                 const response = await apiFetch('/api/v1/nodes');
                 if (!response.ok) return;
                 const nodes = await response.json();
-                nodesContainer.innerHTML = (nodes || []).map(node => nodeTemplate(node)).join('');
+                cachedNodes = Array.isArray(nodes) ? nodes : [];
+                nodesContainer.innerHTML = cachedNodes.map(node => nodeTemplate(node)).join('');
+                const datalist = document.getElementById('route-nodes-datalist');
+                if (datalist) {
+                    datalist.innerHTML = cachedNodes.map(n => `<option value="${n.id}">${n.hostname} (${n.online ? 'online' : 'offline'})</option>`).join('');
+                }
             } catch (error) {
                 console.error('Error fetching nodes:', error);
             }
@@ -496,7 +755,6 @@
         // Generate new node token
         document.getElementById('generate-token').addEventListener('click', async () => {
             try {
-                // Resolve the real Agent endpoint first. Do not mint a token if this fails.
                 const infoResponse = await apiFetch('/api/v1/server-info');
                 if (!infoResponse.ok) throw new Error(`Server configuration request failed (HTTP ${infoResponse.status}). Check the admin password and try again.`);
                 const info = await infoResponse.json();
@@ -512,7 +770,6 @@
                 const installCommand = `curl -fsSL "${serverURL}/install.sh?token=${encodeURIComponent(token)}" | sudo sh`;
                 const debugCommand = `go run ./cmd/agent -server "${serverURL}" -bootstrap "${token}"`;
 
-                // Replace the old browser alert with a usable installation dialog.
                 document.getElementById('fleet-install-dialog')?.remove();
                 const dialog = document.createElement('div');
                 dialog.id = 'fleet-install-dialog';
@@ -526,7 +783,7 @@
                         <h2 id="fleet-install-title" class="text-2xl font-bold text-white">Install a Fleet Agent</h2>
                         <p class="mt-1 text-sm text-gray-400">Run this command on the Linux machine you want to manage.</p>
                       </div>
-                      <button id="fleet-install-close" aria-label="Close" class="rounded-lg px-3 py-1 text-2xl text-gray-400 hover:bg-gray-800 hover:text-white">&times;</button>
+                      <button id="fleet-install-close" aria-label="Close" class="rounded-lg bg-gray-800 px-3 py-1 text-sm font-semibold text-gray-300 hover:bg-red-600 hover:text-white">✕ Close (Esc)</button>
                     </div>
                     <div class="mb-4 rounded-xl border border-gray-700 bg-gray-800/70 p-4">
                       <div class="mb-2 flex items-center justify-between gap-3">
@@ -534,7 +791,7 @@
                         <button id="fleet-copy-install" class="rounded-lg bg-blue-600 px-3 py-2 text-sm font-semibold text-white hover:bg-blue-500">Copy command</button>
                       </div>
                       <pre class="overflow-x-auto whitespace-pre-wrap break-all rounded-lg bg-gray-950 p-3 text-sm leading-6 text-emerald-300"><code id="fleet-install-command"></code></pre>
-                      <p class="mt-2 text-xs text-gray-400">Requires Linux, curl, sudo, and Tailscale connectivity to this Fleet server.</p>
+                      <p class="mt-2 text-xs text-gray-400">Requires Linux, curl, sudo, and connectivity to this Fleet server.</p>
                     </div>
                     <details class="mb-4 rounded-xl border border-gray-700 p-4">
                       <summary class="cursor-pointer text-sm font-semibold text-gray-300">Local development command</summary>
@@ -543,7 +800,7 @@
                     </details>
                     <div class="flex flex-wrap items-center justify-between gap-3 border-t border-gray-800 pt-4">
                       <p class="max-w-md text-xs text-amber-300">This one-time token expires in 1 hour. Keep it private.</p>
-                      <button id="fleet-install-done" class="rounded-lg bg-gray-700 px-4 py-2 text-sm font-semibold text-white hover:bg-gray-600">Done</button>
+                      <button id="fleet-install-done" class="rounded-lg bg-gray-700 px-4 py-2 text-sm font-semibold text-white hover:bg-gray-600">Done (Esc)</button>
                     </div>
                     <p id="fleet-copy-status" role="status" class="mt-3 min-h-5 text-right text-xs text-emerald-300"></p>
                   </section>`;
@@ -579,7 +836,7 @@
                     </div>
                     <p class="text-sm leading-6 text-gray-300" id="fleet-error-message"></p>
                     <div class="mt-5 flex justify-end">
-                      <button id="fleet-error-close" class="rounded-lg bg-gray-700 px-4 py-2 text-sm font-semibold text-white hover:bg-gray-600">Close</button>
+                      <button id="fleet-error-close" class="rounded-lg bg-gray-700 px-4 py-2 text-sm font-semibold text-white hover:bg-gray-600">Close (Esc)</button>
                     </div>
                   </section>`;
                 document.body.appendChild(failure);
@@ -611,13 +868,17 @@
                 fitAddon.fit();
 
                 terminal.onData((data) => {
-                    if (socket) {
+                    if (socket && socket.readyState === WebSocket.OPEN) {
                         socket.send(data);
                     }
                 });
             }
 
-            // Connect to WebSocket with admin_key query parameter & resize frame
+            if (socket) {
+                socket.close();
+                socket = null;
+            }
+
             const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
             const host = window.location.host;
             const key = getAdminKey() || '';
@@ -639,33 +900,95 @@
             };
         }
 
-        document.getElementById('close-terminal').addEventListener('click', () => {
-            if (socket) {
-                socket.close();
-                socket = null;
-            }
-            document.getElementById('terminal-modal').classList.add('hidden');
-        });
-
-        // DNS Providers CRUD
+        // DNS Providers & Certificates CRUD
         async function fetchDNSProviders() {
             try {
                 const response = await apiFetch('/api/v1/dns-providers');
                 if (!response.ok) return;
-                const providers = await response.json();
-                renderDNSProviders(providers);
+                const providers = (await response.json()) || [];
+                const listEl = document.getElementById('dns-providers-list');
+                const selectEl = document.getElementById('cert-provider');
+                if (listEl) {
+                    listEl.innerHTML = providers.length === 0
+                        ? '<div class="text-gray-500">No DNS providers saved yet.</div>'
+                        : providers.map(p => `<div class="flex justify-between bg-gray-800 px-2.5 py-1.5 rounded border border-gray-700"><span><strong>${p.name}</strong> (${p.provider_type})</span><span class="font-mono text-gray-400">${p.id.slice(0, 8)}</span></div>`).join('');
+                }
+                if (selectEl) {
+                    selectEl.innerHTML = providers.length === 0
+                        ? '<option value="">-- Add a DNS Provider first --</option>'
+                        : providers.map(p => `<option value="${p.id}">${p.name} (${p.provider_type})</option>`).join('');
+                }
             } catch (error) {
                 console.error('Error fetching DNS providers:', error);
             }
         }
 
-        function renderDNSProviders(providers) {
-            console.log('DNS Providers:', providers);
+        async function fetchCertificates() {
+            try {
+                const response = await apiFetch('/api/v1/certificates');
+                if (!response.ok) return;
+                const certs = (await response.json()) || [];
+                const listEl = document.getElementById('certificates-list');
+                const routeCertSelect = document.getElementById('route-cert');
+                if (listEl) {
+                    listEl.innerHTML = certs.length === 0
+                        ? '<div class="text-gray-500">No certificates issued yet.</div>'
+                        : certs.map(c => `<div class="flex justify-between bg-gray-800 px-2.5 py-1.5 rounded border border-gray-700"><span><strong>${c.domain}</strong> (${c.acme_env || 'auto'})</span><span class="font-mono text-gray-400">${c.id.slice(0, 8)}</span></div>`).join('');
+                }
+                if (routeCertSelect) {
+                    routeCertSelect.innerHTML = '<option value="">None (HTTP / Auto)</option>' +
+                        certs.map(c => `<option value="${c.id}">${c.domain} (${c.id.slice(0, 8)})</option>`).join('');
+                }
+            } catch (error) {
+                console.error('Error fetching certificates:', error);
+            }
         }
+
+        document.getElementById('dns-add-btn')?.addEventListener('click', async () => {
+            const name = document.getElementById('dns-name')?.value?.trim();
+            const provider_type = document.getElementById('dns-type')?.value || 'cloudflare';
+            const credentials_json = document.getElementById('dns-creds')?.value?.trim() || '{}';
+            if (!name) return;
+            const res = await apiFetch('/api/v1/dns-providers', {
+                method: 'POST',
+                body: JSON.stringify({ name, provider_type, credentials_json })
+            });
+            if (res.ok) {
+                document.getElementById('dns-name').value = '';
+                document.getElementById('dns-creds').value = '';
+                fetchDNSProviders();
+            }
+        });
+
+        document.getElementById('cert-add-btn')?.addEventListener('click', async () => {
+            const domain = document.getElementById('cert-domain')?.value?.trim();
+            const dns_provider_id = document.getElementById('cert-provider')?.value;
+            const acme_env = document.getElementById('cert-env')?.value || 'staging';
+            if (!domain || !dns_provider_id) return;
+            const res = await apiFetch('/api/v1/certificates', {
+                method: 'POST',
+                body: JSON.stringify({ domain, dns_provider_id, acme_env })
+            });
+            if (res.ok) {
+                document.getElementById('cert-domain').value = '';
+                fetchCertificates();
+            }
+        });
 
         // Edit node tags
         function editNodeTags(nodeId, currentTags) {
-            const tagsInput = prompt('Enter tags separated by comma:', currentTags ? currentTags.join(', ') : '');
+            let parsed = [];
+            if (Array.isArray(currentTags)) {
+                parsed = currentTags;
+            } else if (typeof currentTags === 'string' && currentTags.trim() !== '') {
+                try {
+                    const p = JSON.parse(currentTags);
+                    if (Array.isArray(p)) parsed = p;
+                } catch (_) {
+                    parsed = [currentTags];
+                }
+            }
+            const tagsInput = prompt('Enter tags separated by comma:', parsed.join(', '));
             if (tagsInput === null) return;
 
             const tags = tagsInput.split(',').map(t => t.trim()).filter(t => t.length > 0);
@@ -673,7 +996,7 @@
             apiFetch(`/api/v1/nodes/${nodeId}/tags`, {
                 method: 'PUT',
                 body: JSON.stringify({ tags })
-            }).then(res => res.json()).then(data => {
+            }).then(res => res.json()).then(() => {
                 fetchNodes();
             }).catch(err => {
                 console.error('Error updating tags:', err);
@@ -688,32 +1011,98 @@
             });
         }
 
-        // Wire Docker Compose Stack deploy button
+        // Proxy Routes CRUD
+        async function fetchProxyRoutes() {
+            await fetchCertificates();
+            const res = await apiFetch('/api/v1/routes');
+            if (!res.ok) return;
+            const routes = (await res.json()) || [];
+            const tbody = document.getElementById('routes-table-body');
+            if (!tbody) return;
+            if (routes.length === 0) {
+                tbody.innerHTML = '<tr><td colspan="4" class="text-center p-3 text-gray-400">No proxy routes configured.</td></tr>';
+                return;
+            }
+            tbody.innerHTML = routes.map(r => `
+                <tr class="hover:bg-gray-700/40">
+                    <td class="border-b border-gray-700 p-2 font-semibold">${r.domain}</td>
+                    <td class="border-b border-gray-700 p-2 font-mono text-gray-300">${r.node_id}</td>
+                    <td class="border-b border-gray-700 p-2 font-mono text-blue-300">${r.upstream}</td>
+                    <td class="border-b border-gray-700 p-2">
+                        <span class="px-2 py-0.5 rounded text-xs ${r.sync_status === 'synced' ? 'bg-green-900/60 text-green-300' : 'bg-amber-900/60 text-amber-300'}">${r.sync_status || 'pending'}</span>
+                    </td>
+                </tr>
+            `).join('');
+        }
+
+        document.getElementById('route-add-btn')?.addEventListener('click', async () => {
+            const node_id = document.getElementById('route-node')?.value?.trim();
+            const domain = document.getElementById('route-domain')?.value?.trim();
+            const upstream = document.getElementById('route-upstream')?.value?.trim();
+            const cert_id = document.getElementById('route-cert')?.value || '';
+            const msgEl = document.getElementById('route-status-msg');
+            if (!node_id || !domain || !upstream) {
+                if (msgEl) msgEl.textContent = 'Please fill in Target Node, Domain, and Upstream.';
+                return;
+            }
+            const res = await apiFetch('/api/v1/routes', {
+                method: 'POST',
+                body: JSON.stringify({ node_id, domain, upstream, cert_id })
+            });
+            if (res.ok) {
+                if (msgEl) msgEl.textContent = 'Route created and pushed to node.';
+                document.getElementById('route-domain').value = '';
+                document.getElementById('route-upstream').value = '';
+                fetchProxyRoutes();
+            }
+        });
+
+        // Wire Docker Compose Stack deploy button & list
+        async function fetchComposeStacks() {
+            const res = await apiFetch('/api/v1/stacks');
+            if (!res.ok) return;
+            const stacks = (await res.json()) || [];
+            const container = document.getElementById('stacks-list-container');
+            if (!container) return;
+            if (stacks.length === 0) {
+                container.innerHTML = '<div class="text-gray-500 p-2">No Docker Compose stacks deployed yet.</div>';
+                return;
+            }
+            container.innerHTML = stacks.map(s => `
+                <div class="bg-gray-900 border border-gray-700 rounded p-3 flex justify-between items-center">
+                    <div>
+                        <span class="font-bold text-white">${s.name}</span>
+                        <span class="ml-2 text-gray-400">target: <code class="text-teal-300">${s.target_tag || 'all'}</code></span>
+                    </div>
+                    <span class="px-2 py-0.5 rounded text-xs font-semibold ${s.status === 'deployed' ? 'bg-green-900/60 text-green-300' : (s.status === 'failed' ? 'bg-red-900/60 text-red-300' : 'bg-gray-700 text-gray-300')}">${s.status || 'pending'}</span>
+                </div>
+            `).join('');
+        }
+
         document.getElementById('stack-deploy-btn')?.addEventListener('click', async () => {
             const name = document.getElementById('stack-name')?.value?.trim();
             const targetTag = document.getElementById('stack-tag')?.value?.trim() || 'all';
             const yamlContent = document.getElementById('stack-yaml')?.value || '';
-            if (!name || !yamlContent) return;
-            await apiFetch('/api/v1/stacks', {
+            const statusEl = document.getElementById('stack-deploy-status');
+            if (!name || !yamlContent) {
+                if (statusEl) statusEl.textContent = 'Please enter both Stack Name and YAML Content.';
+                return;
+            }
+            if (statusEl) statusEl.textContent = 'Deploying stack over Yamux tunnel...';
+            const res = await apiFetch('/api/v1/stacks', {
                 method: 'POST',
                 body: JSON.stringify({ name, target_tag: targetTag, yaml_content: yamlContent })
             });
-            document.getElementById('stacks-modal').classList.add('hidden');
+            if (res.ok) {
+                const data = await res.json();
+                if (statusEl) statusEl.textContent = `Status: ${data.status} (${(data.deployed_nodes || []).length} node(s))`;
+                fetchComposeStacks();
+            } else {
+                if (statusEl) statusEl.textContent = 'Deploy failed.';
+            }
         });
-
-        async function fetchProxyRoutes() {
-            await apiFetch('/api/v1/routes');
-        }
-
-        async function fetchComposeStacks() {
-            await apiFetch('/api/v1/stacks');
-        }
 
         // Proxmox VE Native Overview & Guest Lifecycle Control
-        document.getElementById('close-pve-modal')?.addEventListener('click', () => {
-            document.getElementById('pve-modal').classList.add('hidden');
-        });
-
         async function fetchPVEOverview() {
             try {
                 const res = await apiFetch('/api/v1/pve/overview');
@@ -814,7 +1203,7 @@
             URL.revokeObjectURL(url);
         });
 
-        // Free Resources Live HTTP Probe & Expiry Countdown
+        // Free Resources Live HTTP Probe & Expiry Countdown (preserves Quota & Note!)
         document.getElementById('probe-resources-btn')?.addEventListener('click', async () => {
             const btn = document.getElementById('probe-resources-btn');
             if (btn) btn.textContent = 'Probing...';
@@ -822,20 +1211,9 @@
                 const res = await apiFetch('/api/v1/resources/probe', { method: 'POST' });
                 if (res.ok) {
                     const data = await res.json();
-                    const tableBody = document.getElementById('free-resources-table');
-                    if (tableBody && Array.isArray(data.items)) {
-                        tableBody.innerHTML = data.items.map(r => `
-                            <tr>
-                                <td class="border border-gray-700 p-2 font-semibold">${r.name}</td>
-                                <td class="border border-gray-700 p-2">${r.category}</td>
-                                <td class="border border-gray-700 p-2">
-                                    <span class="text-xs ${r.expired ? 'text-red-400' : 'text-green-400'}">${r.status}${r.remaining_days !== undefined ? ` (${r.remaining_days}d)` : ''}</span>
-                                </td>
-                                <td class="border border-gray-700 p-2 font-mono text-xs">${r.link ? (r.reachable ? `🟢 HTTP ${r.http_status} (${r.latency_ms}ms)` : `🔴 Unreachable`) : 'Local / No URL'}</td>
-                                <td class="border border-gray-700 p-2 text-xs text-gray-300">-</td>
-                                <td class="border border-gray-700 p-2">${r.link ? `<a href="${r.link}" target="_blank" class="text-blue-400 underline text-sm">Link</a>` : '-'}</td>
-                            </tr>
-                        `).join('');
+                    if (Array.isArray(data.items)) {
+                        cachedResources = data.items;
+                        renderFreeResources(cachedResources);
                     }
                 }
             } finally {
