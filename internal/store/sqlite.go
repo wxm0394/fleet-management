@@ -22,27 +22,31 @@ type Store struct {
 }
 
 type NodeRecord struct {
-	ID          string                `json:"id"`
-	Hostname    string                `json:"hostname"`
-	OS          string                `json:"os"`
-	Arch        string                `json:"arch"`
-	RemoteIP    string                `json:"remote_ip"`
-	Tags        string                `json:"tags"`
-	CreatedAt   int64                 `json:"created_at"`
-	LastSeen    int64                 `json:"last_seen"`
-	Online      bool                  `json:"online"`
-	CPUPercent  float64               `json:"cpu_percent"`
-	MemUsedMB   uint64                `json:"mem_used_mb"`
-	MemTotalMB  uint64                `json:"mem_total_mb"`
-	MemPercent  float64               `json:"mem_percent"`
-	DiskUsedGB  uint64                `json:"disk_used_gb"`
-	DiskTotalGB uint64                `json:"disk_total_gb"`
-	NetRxBps    uint64                `json:"net_rx_bps"`
-	NetTxBps    uint64                `json:"net_tx_bps"`
-	CPUTempC    float64               `json:"cpu_temp_c,omitempty"`
-	Load1       float64               `json:"load_1,omitempty"`
-	UptimeSec   uint64                `json:"uptime_sec"`
-	History     []MetricsHistoryPoint `json:"history,omitempty"`
+	ID                  string                `json:"id"`
+	Hostname            string                `json:"hostname"`
+	OS                  string                `json:"os"`
+	Arch                string                `json:"arch"`
+	RemoteIP            string                `json:"remote_ip"`
+	Tags                string                `json:"tags"`
+	CreatedAt           int64                 `json:"created_at"`
+	LastSeen            int64                 `json:"last_seen"`
+	Online              bool                  `json:"online"`
+	CPUPercent          float64               `json:"cpu_percent"`
+	MemUsedMB           uint64                `json:"mem_used_mb"`
+	MemTotalMB          uint64                `json:"mem_total_mb"`
+	MemPercent          float64               `json:"mem_percent"`
+	DiskUsedGB          uint64                `json:"disk_used_gb"`
+	DiskTotalGB         uint64                `json:"disk_total_gb"`
+	NetRxBps            uint64                `json:"net_rx_bps"`
+	NetTxBps            uint64                `json:"net_tx_bps"`
+	CPUTempC            float64               `json:"cpu_temp_c,omitempty"`
+	Load1               float64               `json:"load_1,omitempty"`
+	UptimeSec           uint64                `json:"uptime_sec"`
+	CircuitState        string                `json:"circuit_state,omitempty"`
+	ConsecutiveFailures int                   `json:"consecutive_failures,omitempty"`
+	LatencyMs           int64                 `json:"latency_ms,omitempty"`
+	AdaptiveWeight      float64               `json:"adaptive_weight,omitempty"`
+	History             []MetricsHistoryPoint `json:"history,omitempty"`
 }
 
 type MetricsHistoryPoint struct {
@@ -884,4 +888,10 @@ func (s *Store) GetPVEConfig() (*PVEConfigRecord, error) {
 	}
 	r.InsecureTLS = insecInt != 0
 	return &r, nil
+}
+
+// CreateHotBackup writes a consistent, compacted SQLite snapshot to destPath using VACUUM INTO (borrowed from 1Panel backup flow).
+func (s *Store) CreateHotBackup(destPath string) error {
+	_, err := s.db.Exec(`VACUUM INTO ?`, destPath)
+	return err
 }

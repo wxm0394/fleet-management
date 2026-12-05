@@ -249,7 +249,7 @@ func collectMetrics(nodeID string) protocol.NodeMetrics {
 
 func handleExec(w http.ResponseWriter, r *http.Request) {
 	var req protocol.ExecRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		http.Error(w, err.Error(), 400)
 		return
 	}
@@ -308,12 +308,27 @@ func handlePTY(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	var waitOnce sync.Once
+	waitCmd := func() {
+		waitOnce.Do(func() {
+			if cmd.Process != nil {
+				_ = cmd.Wait()
+			}
+		})
+	}
+	// Watch process exit and immediately close ptmx + ws to unblock ws.ReadMessage()
+	// (preventing zombie processes and leaked stdin goroutines per tailcat commit 171b9d1)
+	go func() {
+		waitCmd()
+		_ = ptmx.Close()
+		_ = ws.Close()
+	}()
 	defer func() {
 		_ = ptmx.Close()
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
 		}
+		waitCmd()
 	}()
 
 	// PTY -> WebSocket

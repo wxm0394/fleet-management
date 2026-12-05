@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +28,7 @@ import (
 	"time"
 
 	"fleet-panel/internal/acme"
+	"fleet-panel/internal/circuit"
 	"fleet-panel/internal/pve"
 	"fleet-panel/internal/store"
 	"fleet-panel/pkg/protocol"
@@ -48,6 +50,8 @@ var upgrader = websocket.Upgrader{
 type ControlPlane struct {
 	store            *store.Store
 	issuer           acme.Issuer
+	breaker          *circuit.Registry
+	breakerOnce      sync.Once
 	renewingCerts    sync.Map
 	sessions         sync.Map // key: nodeID (string), value: *yamux.Session
 	agentClients     sync.Map // key: nodeID (string), value: *http.Client (reused per session)
@@ -351,6 +355,8 @@ func main() {
 	mux.HandleFunc("/api/v1/routes", cp.handleProxyRoutes)
 	mux.HandleFunc("/api/v1/resources", cp.handleResources)
 	mux.HandleFunc("POST /api/v1/resources/sync-notion", cp.handleNotionSync)
+	mux.HandleFunc("POST /api/v1/resources/probe", cp.handleProbeResources)
+	mux.HandleFunc("GET /api/v1/backup", cp.handleHotBackup)
 	mux.HandleFunc("PUT /api/v1/nodes/{id}/tags", cp.handleNodeTags)
 	mux.HandleFunc("GET /api/v1/stacks", cp.handleListStacks)
 	mux.HandleFunc("POST /api/v1/stacks", cp.handleCreateStack)
@@ -643,7 +649,7 @@ func (cp *ControlPlane) notionRequest(method, path string, body any) ([]byte, in
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode >= 400 {
 		return nil, resp.StatusCode, fmt.Errorf("%d %s", resp.StatusCode, string(respBody))
 	}
@@ -821,6 +827,10 @@ func (cp *ControlPlane) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Evict and close any stale half-open Yamux session from a restarted agent instance (per tailcat commit 1fde774)
+	if prevSess, loaded := cp.sessions.LoadAndDelete(nodeID); loaded && prevSess != nil {
+		_ = prevSess.(*yamux.Session).Close()
+	}
 	client, tr := buildSessionHTTPClient(session)
 	cp.sessions.Store(nodeID, session)
 	cp.agentClients.Store(nodeID, client)
@@ -859,27 +869,42 @@ func (cp *ControlPlane) newAgentClient(nodeID string) (*http.Client, error) {
 	return client, nil
 }
 
+func (cp *ControlPlane) getBreaker() *circuit.Registry {
+	cp.breakerOnce.Do(func() {
+		if cp.breaker == nil {
+			cp.breaker = circuit.NewRegistry(3, 60*time.Second)
+		}
+	})
+	return cp.breaker
+}
+
 func (cp *ControlPlane) pollSingleNodeMetrics(nodeID string) (*protocol.NodeMetrics, error) {
 	c, err := cp.newAgentClient(nodeID)
 	if err != nil {
+		cp.getBreaker().ObserveFailure(nodeID)
 		return nil, err
 	}
+	start := time.Now()
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://agent/rpc/metrics", nil)
 	if err != nil {
 		return nil, err
 	}
 	resp, err := c.Do(req)
 	if err != nil {
+		cp.getBreaker().ObserveFailure(nodeID)
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		cp.getBreaker().ObserveFailure(nodeID)
 		return nil, fmt.Errorf("agent metrics status %d", resp.StatusCode)
 	}
 	var m protocol.NodeMetrics
-	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&m); err != nil {
+		cp.getBreaker().ObserveFailure(nodeID)
 		return nil, err
 	}
+	cp.getBreaker().ObserveSuccess(nodeID, time.Since(start))
 	cp.metricsCache.Store(nodeID, m)
 	_ = cp.store.TouchNodeLastSeen(nodeID)
 
@@ -1022,6 +1047,11 @@ func (cp *ControlPlane) enrichNodesWithMetrics(nodes []store.NodeRecord) []store
 				applyCachedMetrics(&nodes[i], *fresh)
 			}
 		}
+		cb := cp.getBreaker().Snapshot(nodes[i].ID)
+		nodes[i].CircuitState = string(cb.State)
+		nodes[i].ConsecutiveFailures = cb.ConsecutiveFailures
+		nodes[i].LatencyMs = cb.LatencyMs
+		nodes[i].AdaptiveWeight = cb.AdaptiveWeight
 		if hist, err := cp.store.GetNodeMetricsHistory(nodes[i].ID, since24h, 36); err == nil && len(hist) > 0 {
 			nodes[i].History = hist
 		}
@@ -1061,7 +1091,7 @@ func (cp *ControlPlane) handleNodeExec(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "node offline", 503)
 		return
 	}
-	body, _ := io.ReadAll(r.Body)
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
 	resp, err := c.Post("http://agent/rpc/exec", "application/json", bytes.NewReader(body))
 	if err != nil {
 		http.Error(w, err.Error(), 502)
@@ -1069,7 +1099,7 @@ func (cp *ControlPlane) handleNodeExec(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 	w.Header().Set("Content-Type", "application/json")
-	_, _ = io.Copy(w, resp.Body)
+	_, _ = io.Copy(w, io.LimitReader(resp.Body, 4<<20))
 }
 
 func (cp *ControlPlane) handleNodePTY(w http.ResponseWriter, r *http.Request) {
@@ -1614,4 +1644,95 @@ func (cp *ControlPlane) handlePVEGuestAction(w http.ResponseWriter, r *http.Requ
 		"action":  req.Action,
 		"upid":    upid,
 	})
+}
+
+type ResourceProbeItem struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Category      string `json:"category"`
+	Status        string `json:"status"`
+	Link          string `json:"link"`
+	HTTPStatus    int    `json:"http_status"`
+	LatencyMs     int64  `json:"latency_ms"`
+	Reachable     bool   `json:"reachable"`
+	RemainingDays *int   `json:"remaining_days,omitempty"`
+	Expired       bool   `json:"expired"`
+}
+
+func (cp *ControlPlane) handleProbeResources(w http.ResponseWriter, r *http.Request) {
+	resources, err := cp.store.ListFreeResources(nil, nil)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+
+	now := time.Now()
+	client := &http.Client{Timeout: 5 * time.Second}
+	results := make([]ResourceProbeItem, len(resources))
+
+	var wg sync.WaitGroup
+	for idx, res := range resources {
+		wg.Add(1)
+		go func(i int, item store.FreeResourceRecord) {
+			defer wg.Done()
+			out := ResourceProbeItem{
+				ID:       item.ID,
+				Name:     item.Name,
+				Category: item.Category,
+				Status:   item.Status,
+				Link:     item.Link,
+			}
+			if item.ExpiresAt > 0 {
+				expTime := time.Unix(item.ExpiresAt, 0)
+				days := int(expTime.Sub(now).Hours() / 24)
+				out.RemainingDays = &days
+				if now.After(expTime) {
+					out.Expired = true
+				}
+			}
+			if strings.TrimSpace(item.Link) != "" {
+				start := time.Now()
+				req, reqErr := http.NewRequestWithContext(r.Context(), http.MethodGet, item.Link, nil)
+				if reqErr == nil {
+					req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)")
+					resp, doErr := client.Do(req)
+					if doErr == nil {
+						out.HTTPStatus = resp.StatusCode
+						out.LatencyMs = time.Since(start).Milliseconds()
+						out.Reachable = resp.StatusCode >= 200 && resp.StatusCode < 500
+						resp.Body.Close()
+					}
+				}
+			}
+			results[i] = out
+		}(idx, res)
+	}
+	wg.Wait()
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"checked_at": now.Unix(),
+		"count":      len(results),
+		"items":      results,
+	})
+}
+
+func (cp *ControlPlane) handleHotBackup(w http.ResponseWriter, r *http.Request) {
+	tmpDir, err := os.MkdirTemp("", "fleet-backup-*")
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	defer os.RemoveAll(tmpDir)
+
+	snapPath := filepath.Join(tmpDir, "fleet-backup.db")
+	if err := cp.store.CreateHotBackup(snapPath); err != nil {
+		http.Error(w, "hot backup failed: "+err.Error(), 500)
+		return
+	}
+
+	filename := fmt.Sprintf("fleet-backup-%s.db", time.Now().UTC().Format("20060102-150405"))
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	http.ServeFile(w, r, snapPath)
 }

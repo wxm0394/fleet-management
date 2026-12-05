@@ -21,7 +21,10 @@
     <div class="container mx-auto p-4">
         <div class="flex justify-between items-center mb-4">
             <h1 class="text-2xl font-bold">Fleet Management Dashboard</h1>
-            <button id="generate-token" class="bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded">+ Generate New Node</button>
+            <div class="flex items-center gap-2">
+                <button id="backup-db-btn" class="bg-teal-700 hover:bg-teal-600 text-white font-semibold py-2 px-3 rounded text-sm">⬇ Backup SQLite</button>
+                <button id="generate-token" class="bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded">+ Generate New Node</button>
+            </div>
         </div>
 
         <!-- Tab Navigation -->
@@ -222,8 +225,9 @@
     <div id="free-resources-modal" class="fixed inset-0 bg-black bg-opacity-50 hidden flex items-center justify-center">
         <div class="bg-gray-800 p-6 rounded-lg w-4/5 max-w-3xl h-auto">
             <div class="space-y-4">
-                <div>
-                    <h2 class="text-xl font-bold">Free Resources</h2>
+                <div class="flex justify-between items-center">
+                    <h2 class="text-xl font-bold">Free Resources (17 Seeded Assets + Live HTTP Prober)</h2>
+                    <button id="probe-resources-btn" class="bg-blue-600 hover:bg-blue-500 text-white font-semibold px-3 py-1.5 rounded text-xs">⚡ Probe All Links &amp; Expiry</button>
                 </div>
                 <div>
                     <table class="w-full border-collapse">
@@ -431,9 +435,10 @@
                         ${cpuTemp > 0 ? `<span class="text-xs text-amber-400 font-mono">${cpuTemp.toFixed(1)}°C</span>` : ''}
                     </div>
                     <div class="flex items-center justify-between mb-2">
-                        <div class="flex items-center">
-                            <span class="inline-block w-2 h-2 rounded-full mr-2 ${statusColor}"></span>
+                        <div class="flex items-center gap-2">
+                            <span class="inline-block w-2 h-2 rounded-full ${statusColor}"></span>
                             <span class="text-sm">${node.online ? 'Online' : 'Offline'}</span>
+                            ${node.circuit_state ? `<span class="text-[11px] font-mono px-1.5 py-0.5 rounded ${node.circuit_state === 'open' ? 'bg-red-900/70 text-red-300' : 'bg-teal-900/60 text-teal-300'}">${node.circuit_state} · w=${node.adaptive_weight ?? 1}x</span>` : ''}
                         </div>
                         <span class="text-xs text-gray-400 font-mono metric-value">↓ ${fmtRate(netRx)} · ↑ ${fmtRate(netTx)}</span>
                     </div>
@@ -792,6 +797,50 @@
                 body: JSON.stringify({ name: 'Home PVE 16GB', api_url, api_token, insecure_tls })
             });
             fetchPVEOverview();
+        });
+
+        // SQLite Online Hot Backup Download (1Panel pattern)
+        document.getElementById('backup-db-btn')?.addEventListener('click', async () => {
+            const res = await apiFetch('/api/v1/backup');
+            if (!res.ok) return;
+            const blob = await res.blob();
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `fleet-backup-${new Date().toISOString().slice(0, 10)}.db`;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            URL.revokeObjectURL(url);
+        });
+
+        // Free Resources Live HTTP Probe & Expiry Countdown
+        document.getElementById('probe-resources-btn')?.addEventListener('click', async () => {
+            const btn = document.getElementById('probe-resources-btn');
+            if (btn) btn.textContent = 'Probing...';
+            try {
+                const res = await apiFetch('/api/v1/resources/probe', { method: 'POST' });
+                if (res.ok) {
+                    const data = await res.json();
+                    const tableBody = document.getElementById('free-resources-table');
+                    if (tableBody && Array.isArray(data.items)) {
+                        tableBody.innerHTML = data.items.map(r => `
+                            <tr>
+                                <td class="border border-gray-700 p-2 font-semibold">${r.name}</td>
+                                <td class="border border-gray-700 p-2">${r.category}</td>
+                                <td class="border border-gray-700 p-2">
+                                    <span class="text-xs ${r.expired ? 'text-red-400' : 'text-green-400'}">${r.status}${r.remaining_days !== undefined ? ` (${r.remaining_days}d)` : ''}</span>
+                                </td>
+                                <td class="border border-gray-700 p-2 font-mono text-xs">${r.link ? (r.reachable ? `🟢 HTTP ${r.http_status} (${r.latency_ms}ms)` : `🔴 Unreachable`) : 'Local / No URL'}</td>
+                                <td class="border border-gray-700 p-2 text-xs text-gray-300">-</td>
+                                <td class="border border-gray-700 p-2">${r.link ? `<a href="${r.link}" target="_blank" class="text-blue-400 underline text-sm">Link</a>` : '-'}</td>
+                            </tr>
+                        `).join('');
+                    }
+                }
+            } finally {
+                if (btn) btn.textContent = '⚡ Probe All Links & Expiry';
+            }
         });
 
         // Initial load (5s interval since server aggregates metrics every 10s)
