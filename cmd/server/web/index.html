@@ -65,7 +65,7 @@
 
         <!-- Read-only Free Resources dashboard (no agent): mirrors Free Resources tab, no controls -->
         <div class="mt-6">
-            <h2 class="text-lg font-bold text-white px-1">只读 &middot; Free Resources <span class="text-xs font-normal text-gray-400">(无 Agent，仅状态 &mdash; 与 Free Resources 标签页同源)</span></h2>
+            <h2 class="text-lg font-bold text-white px-1">只读 &middot; Free Resources <span class="text-xs font-normal text-gray-400">(无 Agent — CPU/Mem/Disk 为套餐配额，非实时用量；实时状态见探针）</span></h2>
             <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 py-2" id="readonly-resources-grid"></div>
         </div>
     </div>
@@ -672,12 +672,49 @@
             });
         }
 
+        // Parse plan allocation (CPU/Mem/Disk) from a resource's quota+note text.
+        // No agent => no live usage or 24h trend; these are the plan's stated limits.
+        function parseAlloc(resource) {
+            const text = `${resource.quota || ''} ${resource.note || ''}`;
+            const out = { cpu: '—', mem: '—', disk: '—' };
+            let m = text.match(/(\d+(?:\.\d+)?)\s*(vCPU|核)/);
+            if (m) out.cpu = m[1] + ' ' + m[2];
+            m = text.match(/(?:vCPU|核)\s*[\/／]\s*(\d+(?:\.\d+)?)\s*(MB|MiB|GB|GiB)/)
+                || text.match(/(\d+(?:\.\d+)?)\s*(MB|MiB|GB|GiB)\s*[\/／]\s*\d+(?:\.\d+)?\s*(?:vCPU|核)/)
+                || text.match(/(\d+(?:\.\d+)?)\s*(GB|GiB)\s*\/\s*会话/);
+            if (m) out.mem = m[1] + ' ' + m[2];
+            m = text.match(/(\d+(?:\.\d+)?)\s*(GB|GiB|TB|TiB)\s*(?:SSD|NVMe|磁盘|存储|硬盘|空间)/);
+            if (m) {
+                out.disk = m[1] + ' ' + m[2];
+            } else {
+                const re = /(\d+(?:\.\d+)?)\s*(GB|GiB|TB|TiB)/g;
+                let mm;
+                while ((mm = re.exec(text)) !== null) {
+                    const before = text.slice(Math.max(0, mm.index - 3), mm.index);
+                    if (/每月|月/.test(before)) continue;
+                    const val = mm[1] + ' ' + mm[2];
+                    if (val === out.mem) continue;
+                    out.disk = val;
+                    break;
+                }
+            }
+            return out;
+        }
+
         // Read-only Free Resources dashboard on the Nodes tab (no agent, no controls)
         function renderReadonlyResources(resources) {
             const grid = document.getElementById('readonly-resources-grid');
             if (!grid) return;
             grid.innerHTML = '';
-            const list = resources || [];
+            // Only SSH-uncontrollable hosts/nodes: host categories, active status, not expired by date.
+            // Excludes API/tokens, account benefits, self-owned devices, unclaimed and expired.
+            const HOST_CATEGORIES = ['域名主机', '节点', '云电脑'];
+            const nowSec = Math.floor(Date.now() / 1000);
+            const list = (resources || []).filter(r =>
+                HOST_CATEGORIES.includes(r.category) &&
+                (r.status === '正常' || r.status === 'active') &&
+                !(r.expires_at && r.expires_at > 0 && r.expires_at < nowSec)
+            );
             if (list.length === 0) {
                 grid.innerHTML = '<div class="text-gray-400 text-sm px-1">No free resources</div>';
                 return;
@@ -692,6 +729,7 @@
                 const probeBadge = resource.http_status !== undefined
                     ? `<div class="mt-1 font-mono text-xs ${resource.reachable ? 'text-emerald-400' : 'text-red-400'}">${resource.link ? (resource.reachable ? `🟢 HTTP ${resource.http_status} (${resource.latency_ms}ms)` : '🔴 Unreachable') : 'Local / No URL'}</div>`
                     : '';
+                const alloc = parseAlloc(resource);
                 const card = document.createElement('div');
                 card.className = 'bg-gray-800 border border-gray-700 rounded-xl p-4';
                 card.innerHTML = `
@@ -700,6 +738,11 @@
                         <span class="px-2 py-0.5 rounded text-xs font-medium ${statusBadgeClass}">${resource.status}${resource.remaining_days !== undefined ? ` (${resource.remaining_days}d)` : ''}</span>
                     </div>
                     <div class="text-xs text-gray-400 mt-1">${resource.category || ''}</div>
+                    <div class="mt-2 space-y-1 text-xs">
+                        <div class="flex justify-between"><span class="text-gray-400">CPU</span><span class="text-gray-200 font-mono">${alloc.cpu}</span></div>
+                        <div class="flex justify-between"><span class="text-gray-400">Mem</span><span class="text-gray-200 font-mono">${alloc.mem}</span></div>
+                        <div class="flex justify-between"><span class="text-gray-400">Disk</span><span class="text-gray-200 font-mono">${alloc.disk}</span></div>
+                    </div>
                     <div class="text-xs text-gray-200 mt-1">${resource.quota || '-'}${probeBadge}</div>
                     ${resource.note ? `<div class="text-xs text-gray-400 mt-1">${resource.note}</div>` : ''}
                     ${resource.link ? `<a href="${resource.link}" target="_blank" rel="noopener" class="text-blue-400 hover:text-blue-300 underline text-xs font-medium">Open ↗</a>` : ''}
