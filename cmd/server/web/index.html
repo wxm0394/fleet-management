@@ -62,6 +62,12 @@
         </div>
 
         <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 py-2" id="nodes-container"></div>
+
+        <!-- Read-only Free Resources dashboard (no agent): mirrors Free Resources tab, no controls -->
+        <div class="mt-6">
+            <h2 class="text-lg font-bold text-white px-1">只读 &middot; Free Resources <span class="text-xs font-normal text-gray-400">(无 Agent，仅状态 &mdash; 与 Free Resources 标签页同源)</span></h2>
+            <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 py-2" id="readonly-resources-grid"></div>
+        </div>
     </div>
 
     <!-- Terminal Modal -->
@@ -607,6 +613,7 @@
                 const resources = await response.json();
                 cachedResources = Array.isArray(resources) ? resources : [];
                 renderFreeResources(cachedResources);
+                renderReadonlyResources(cachedResources);
             } catch (error) {
                 console.error('Error fetching free resources:', error);
             }
@@ -662,6 +669,42 @@
                     </td>
                 `;
                 tableBody.appendChild(row);
+            });
+        }
+
+        // Read-only Free Resources dashboard on the Nodes tab (no agent, no controls)
+        function renderReadonlyResources(resources) {
+            const grid = document.getElementById('readonly-resources-grid');
+            if (!grid) return;
+            grid.innerHTML = '';
+            const list = resources || [];
+            if (list.length === 0) {
+                grid.innerHTML = '<div class="text-gray-400 text-sm px-1">No free resources</div>';
+                return;
+            }
+            list.forEach(resource => {
+                const isOk = resource.status === 'active' || resource.status === '正常';
+                const statusBadgeClass = isOk && !resource.expired
+                    ? 'bg-green-900/60 text-green-300 border border-green-700/50'
+                    : (resource.status === '待续' || resource.status === '待领'
+                        ? 'bg-amber-900/60 text-amber-300 border border-amber-700/50'
+                        : 'bg-red-900/60 text-red-300 border border-red-700/50');
+                const probeBadge = resource.http_status !== undefined
+                    ? `<div class="mt-1 font-mono text-xs ${resource.reachable ? 'text-emerald-400' : 'text-red-400'}">${resource.link ? (resource.reachable ? `🟢 HTTP ${resource.http_status} (${resource.latency_ms}ms)` : '🔴 Unreachable') : 'Local / No URL'}</div>`
+                    : '';
+                const card = document.createElement('div');
+                card.className = 'bg-gray-800 border border-gray-700 rounded-xl p-4';
+                card.innerHTML = `
+                    <div class="flex items-baseline justify-between gap-2">
+                        <span class="font-bold text-white">${resource.name}</span>
+                        <span class="px-2 py-0.5 rounded text-xs font-medium ${statusBadgeClass}">${resource.status}${resource.remaining_days !== undefined ? ` (${resource.remaining_days}d)` : ''}</span>
+                    </div>
+                    <div class="text-xs text-gray-400 mt-1">${resource.category || ''}</div>
+                    <div class="text-xs text-gray-200 mt-1">${resource.quota || '-'}${probeBadge}</div>
+                    ${resource.note ? `<div class="text-xs text-gray-400 mt-1">${resource.note}</div>` : ''}
+                    ${resource.link ? `<a href="${resource.link}" target="_blank" rel="noopener" class="text-blue-400 hover:text-blue-300 underline text-xs font-medium">Open ↗</a>` : ''}
+                `;
+                grid.appendChild(card);
             });
         }
 
@@ -1339,6 +1382,7 @@
                     if (Array.isArray(data.items)) {
                         cachedResources = data.items;
                         renderFreeResources(cachedResources);
+                        renderReadonlyResources(cachedResources);
                     }
                 }
             } finally {
@@ -1348,6 +1392,7 @@
 
         // Initial load (5s interval since server aggregates metrics every 10s)
         fetchNodes();
+        fetchFreeResources();
         setInterval(fetchNodes, 5000);
     </script>
 </body>
