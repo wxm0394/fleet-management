@@ -362,6 +362,33 @@ func handlePTY(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+var caddyAdminBaseURL = "http://127.0.0.1:2019"
+
+func caddyAdminRequest(client *http.Client, method, path string, body any) (int, string, error) {
+	var bodyReader io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return 0, "", err
+		}
+		bodyReader = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, strings.TrimRight(caddyAdminBaseURL, "/")+path, bodyReader)
+	if err != nil {
+		return 0, "", err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, "", err
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(respBody), nil
+}
+
 func handleCaddySync(w http.ResponseWriter, r *http.Request) {
 	var payload protocol.CaddySyncPayload
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
@@ -370,12 +397,6 @@ func handleCaddySync(w http.ResponseWriter, r *http.Request) {
 	}
 
 	caddyConfig := buildCaddyConfig(payload)
-	configJSON, err := json.Marshal(caddyConfig)
-	if err != nil {
-		http.Error(w, err.Error(), 500)
-		return
-	}
-
 	w.Header().Set("Content-Type", "application/json")
 
 	if payload.DryRun {
@@ -387,44 +408,94 @@ func handleCaddySync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// POST to Caddy Admin API
-	caddyAdminURL := "http://127.0.0.1:2019/load"
-	req, err := http.NewRequest("POST", caddyAdminURL, bytes.NewBuffer(configJSON))
-	if err != nil {
-		_ = json.NewEncoder(w).Encode(protocol.CaddySyncResponse{
-			Success: false,
-			Message: "Failed to create Caddy Admin API request: " + err.Error(),
-			Config:  caddyConfig,
-		})
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
-
 	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		_ = json.NewEncoder(w).Encode(protocol.CaddySyncResponse{
-			Success: false,
-			Message: "Caddy Admin API unreachable (127.0.0.1:2019): " + err.Error() + ". Check if Caddy is running on host.",
-			Config:  caddyConfig,
-		})
-		return
-	}
-	defer resp.Body.Close()
+	apps, _ := caddyConfig["apps"].(map[string]interface{})
 
-	respBody, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != 200 {
-		_ = json.NewEncoder(w).Encode(protocol.CaddySyncResponse{
-			Success: false,
-			Message: "Caddy Admin API error: " + string(respBody),
-			Config:  caddyConfig,
-		})
-		return
+	// 1. Incrementally update only the dedicated "fleet_srv" HTTP server so non-fleet Caddy sites are preserved.
+	if httpApp, hasHTTP := apps["http"].(map[string]interface{}); hasHTTP {
+		servers, _ := httpApp["servers"].(map[string]interface{})
+		fleetSrv := servers["fleet_srv"]
+
+		status, _, err := caddyAdminRequest(client, http.MethodGet, "/config/apps/http/servers", nil)
+		if err != nil {
+			_ = json.NewEncoder(w).Encode(protocol.CaddySyncResponse{
+				Success: false,
+				Message: "Caddy Admin API unreachable (" + caddyAdminBaseURL + "): " + err.Error() + ". Check if Caddy is running on host.",
+				Config:  caddyConfig,
+			})
+			return
+		}
+		var putStatus int
+		var putBody string
+		if status == http.StatusOK {
+			putStatus, putBody, err = caddyAdminRequest(client, http.MethodPut, "/config/apps/http/servers/fleet_srv", fleetSrv)
+		} else {
+			putStatus, putBody, err = caddyAdminRequest(client, http.MethodPut, "/config/apps/http", httpApp)
+		}
+		if err != nil || putStatus < 200 || putStatus >= 300 {
+			msg := putBody
+			if err != nil {
+				msg = err.Error()
+			}
+			_ = json.NewEncoder(w).Encode(protocol.CaddySyncResponse{
+				Success: false,
+				Message: "Caddy Admin API HTTP sync error: " + msg,
+				Config:  caddyConfig,
+			})
+			return
+		}
+	} else {
+		// 0 fleet routes: remove only fleet_srv, leaving unrelated servers intact.
+		delStatus, delBody, err := caddyAdminRequest(client, http.MethodDelete, "/config/apps/http/servers/fleet_srv", nil)
+		if err != nil {
+			_ = json.NewEncoder(w).Encode(protocol.CaddySyncResponse{
+				Success: false,
+				Message: "Caddy Admin API unreachable (" + caddyAdminBaseURL + "): " + err.Error(),
+				Config:  caddyConfig,
+			})
+			return
+		}
+		if delStatus != http.StatusOK && delStatus != http.StatusNotFound {
+			_ = json.NewEncoder(w).Encode(protocol.CaddySyncResponse{
+				Success: false,
+				Message: "Caddy Admin API delete error: " + delBody,
+				Config:  caddyConfig,
+			})
+			return
+		}
+	}
+
+	// 2. Incrementally sync TLS load_pem certificates when provided.
+	if tlsApp, hasTLS := apps["tls"].(map[string]interface{}); hasTLS {
+		certsMap, _ := tlsApp["certificates"].(map[string]interface{})
+		loadPEM := certsMap["load_pem"]
+		status, _, err := caddyAdminRequest(client, http.MethodGet, "/config/apps/tls/certificates", nil)
+		if err == nil {
+			var tlsStatus int
+			var tlsBody string
+			if status == http.StatusOK {
+				tlsStatus, tlsBody, err = caddyAdminRequest(client, http.MethodPut, "/config/apps/tls/certificates/load_pem", loadPEM)
+			} else {
+				tlsStatus, tlsBody, err = caddyAdminRequest(client, http.MethodPut, "/config/apps/tls", tlsApp)
+			}
+			if err != nil || tlsStatus < 200 || tlsStatus >= 300 {
+				msg := tlsBody
+				if err != nil {
+					msg = err.Error()
+				}
+				_ = json.NewEncoder(w).Encode(protocol.CaddySyncResponse{
+					Success: false,
+					Message: "Caddy Admin API TLS sync error: " + msg,
+					Config:  caddyConfig,
+				})
+				return
+			}
+		}
 	}
 
 	_ = json.NewEncoder(w).Encode(protocol.CaddySyncResponse{
 		Success: true,
-		Message: "Caddy configuration updated successfully in memory",
+		Message: "Caddy configuration incrementally updated in memory (fleet_srv)",
 		Config:  caddyConfig,
 	})
 }
@@ -466,7 +537,7 @@ func buildCaddyConfig(payload protocol.CaddySyncPayload) map[string]interface{} 
 	if len(routes) > 0 {
 		apps["http"] = map[string]interface{}{
 			"servers": map[string]interface{}{
-				"srv0": map[string]interface{}{
+				"fleet_srv": map[string]interface{}{
 					"listen": []string{":443", ":80"},
 					"routes": routes,
 				},

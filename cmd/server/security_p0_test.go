@@ -468,9 +468,17 @@ func TestP0ListResilientToUndecryptableRecords(t *testing.T) {
 		t.Fatalf("expected ListCertificates to tolerate undecryptable row and return 2, got err=%v len=%d", err, len(certs))
 	}
 
-	// ListExpiringCertificates must skip the broken row and still return the healthy expiring cert
+	// ListExpiringCertificates must return both expiring certs (clearing undecryptable key so ACME renewal regenerates & re-encrypts it)
 	expiring, err := db.ListExpiringCertificates(48 * time.Hour)
-	if err != nil || len(expiring) != 1 || expiring[0].Domain != "new.example.com" {
-		t.Fatalf("expected ListExpiringCertificates to skip broken row and return new.example.com, got err=%v list=%+v", err, expiring)
+	if err != nil || len(expiring) != 2 {
+		t.Fatalf("expected ListExpiringCertificates to return 2 expiring certs (including broken-key cert for renewal), got err=%v list=%+v", err, expiring)
+	}
+	for _, c := range expiring {
+		if c.Domain == "old.example.com" && c.KeyPEM != "" {
+			t.Fatalf("expected undecryptable expiring cert to have cleared KeyPEM, got %q", c.KeyPEM)
+		}
+		if c.Domain == "new.example.com" && c.KeyPEM == "" {
+			t.Fatalf("expected healthy expiring cert to retain decrypted KeyPEM")
+		}
 	}
 }

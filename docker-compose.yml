@@ -1,5 +1,3 @@
-version: "3.8"
-
 services:
   fleet-management:
     build:
@@ -8,10 +6,14 @@ services:
     ports:
       - "8080:8080"
     environment:
-      - LISTEN_ADDR=:8080
-      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-admin123}
-      - DATABASE_PATH=/data/fleet.db
-      - ACME_EMAIL=${ACME_EMAIL:-}
+      - FLEET_LISTEN_ADDR=:8080
+      - FLEET_DB_PATH=/data/fleet.db
+      - FLEET_ADMIN_PASS=${FLEET_ADMIN_PASS:-}
+      - FLEET_ENCRYPTION_KEY=${FLEET_ENCRYPTION_KEY:-}
+      - FLEET_TRUST_PROXY_HEADERS=${FLEET_TRUST_PROXY_HEADERS:-false}
+      - FLEET_SERVER_URL=${FLEET_SERVER_URL:-}
+      - NOTION_API_KEY=${NOTION_API_KEY:-}
+      - NOTION_DATABASE_ID=${NOTION_DATABASE_ID:-}
     volumes:
       - fleet-data:/data
     restart: unless-stopped

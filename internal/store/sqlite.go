@@ -162,7 +162,7 @@ func NewSQLiteStore(dbPath string) (*Store, error) {
 		os TEXT NOT NULL,
 		arch TEXT NOT NULL,
 		remote_ip TEXT NOT NULL,
-		tags TEXT DEFAULT '{}',
+		tags TEXT DEFAULT '[]',
 		created_at INTEGER NOT NULL,
 		last_seen INTEGER NOT NULL
 	) WITHOUT ROWID;
@@ -254,6 +254,7 @@ func NewSQLiteStore(dbPath string) (*Store, error) {
 	if _, err := db.Exec(schema); err != nil {
 		return nil, err
 	}
+	_, _ = db.Exec(`UPDATE nodes SET tags = '[]' WHERE tags = '{}' OR tags = ''`)
 	ConfigureEncryptionKeyPath(dbPath)
 	if err := InitEncryptionKey(); err != nil {
 		_ = db.Close()
@@ -360,6 +361,63 @@ func (s *Store) CreateBootstrapToken(ttl time.Duration) (string, error) {
 	expires := time.Now().Add(ttl).Unix()
 	_, err = s.db.Exec(`INSERT INTO bootstrap_tokens (token, expires_at, used) VALUES (?, ?, 0)`, token, expires)
 	return token, err
+}
+
+type BootstrapTokenRecord struct {
+	Token     string `json:"token"`
+	ExpiresAt int64  `json:"expires_at"`
+	Used      bool   `json:"used"`
+}
+
+func (s *Store) ListBootstrapTokens() ([]BootstrapTokenRecord, error) {
+	rows, err := s.db.Query(`SELECT token, expires_at, used FROM bootstrap_tokens ORDER BY expires_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	list := []BootstrapTokenRecord{}
+	for rows.Next() {
+		var r BootstrapTokenRecord
+		var usedInt int
+		if err := rows.Scan(&r.Token, &r.ExpiresAt, &usedInt); err != nil {
+			return nil, err
+		}
+		r.Used = usedInt == 1
+		list = append(list, r)
+	}
+	return list, nil
+}
+
+func (s *Store) DeleteBootstrapToken(token string) error {
+	res, err := s.db.Exec(`DELETE FROM bootstrap_tokens WHERE token = ?`, token)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+func (s *Store) DeleteNode(id string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.Exec(`DELETE FROM nodes WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	_, _ = tx.Exec(`DELETE FROM proxy_routes WHERE node_id = ?`, id)
+	_, _ = tx.Exec(`DELETE FROM metrics_history WHERE node_id = ?`, id)
+	return tx.Commit()
 }
 
 // ExchangeBootstrapToken 验证一次性 Token 并签发持久化 UUIDv7 节点身份
@@ -618,10 +676,11 @@ func (s *Store) ListExpiringCertificates(threshold time.Duration) ([]Certificate
 		}
 		decKey, err := DecryptCredentials(r.KeyPEM)
 		if err != nil {
-			log.Printf("[ERROR] Skipping undecryptable expiring certificate %s (%s): %v", r.ID, r.Domain, err)
-			continue
+			log.Printf("[WARN] Expiring certificate %s (%s) key could not be decrypted; returning with empty key for fresh ACME renewal: %v", r.ID, r.Domain, err)
+			r.KeyPEM = ""
+		} else {
+			r.KeyPEM = decKey
 		}
-		r.KeyPEM = decKey
 		list = append(list, r)
 	}
 	return list, nil
