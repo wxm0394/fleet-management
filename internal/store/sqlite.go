@@ -253,8 +253,14 @@ func NewSQLiteStore(dbPath string) (*Store, error) {
 	if _, err := db.Exec(schema); err != nil {
 		return nil, err
 	}
+	ConfigureEncryptionKeyPath(dbPath)
+	if err := InitEncryptionKey(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	s := &Store{db: db}
 	if err := s.SeedFreeResources(); err != nil {
+		_ = db.Close()
 		return nil, err
 	}
 	return s, nil
@@ -467,9 +473,10 @@ func (s *Store) GetDNSProvider(id string) (*DNSProviderRecord, error) {
 		return nil, err
 	}
 	decryptedCreds, err := DecryptCredentials(r.CredentialsJSON)
-	if err == nil {
-		r.CredentialsJSON = decryptedCreds
+	if err != nil {
+		return nil, fmt.Errorf("decrypt DNS provider %s credentials: %w", r.ID, err)
 	}
+	r.CredentialsJSON = decryptedCreds
 	return &r, nil
 }
 
@@ -487,9 +494,10 @@ func (s *Store) ListDNSProviders() ([]DNSProviderRecord, error) {
 			return nil, err
 		}
 		decryptedCreds, err := DecryptCredentials(r.CredentialsJSON)
-		if err == nil {
-			r.CredentialsJSON = decryptedCreds
+		if err != nil {
+			return nil, fmt.Errorf("decrypt DNS provider %s credentials: %w", r.ID, err)
 		}
+		r.CredentialsJSON = decryptedCreds
 		list = append(list, r)
 	}
 	return list, nil
@@ -531,11 +539,16 @@ func (s *Store) CreateCertificate(domain, dnsProviderID, acmeEnv, certPEM, keyPE
 		return "", fmt.Errorf("failed to parse certificate: %w", err)
 	}
 
+	encryptedKey, err := EncryptCredentials(keyPEM)
+	if err != nil {
+		return "", fmt.Errorf("encrypt certificate key: %w", err)
+	}
+
 	expiresAt := cert.NotAfter.Unix()
 	now := time.Now().Unix()
 	_, err = s.db.Exec(
 		`INSERT INTO certificates (id, domain, dns_provider_id, acme_env, cert_pem, key_pem, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		id.String(), domain, dnsProviderID, acmeEnv, certPEM, keyPEM, expiresAt, now,
+		id.String(), domain, dnsProviderID, acmeEnv, certPEM, encryptedKey, expiresAt, now,
 	)
 	if err != nil {
 		return "", err
@@ -550,6 +563,11 @@ func (s *Store) GetCertificate(id string) (*CertificateRecord, error) {
 	if err != nil {
 		return nil, err
 	}
+	decKey, err := DecryptCredentials(r.KeyPEM)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt certificate %s key: %w", r.ID, err)
+	}
+	r.KeyPEM = decKey
 	return &r, nil
 }
 
@@ -566,6 +584,11 @@ func (s *Store) ListCertificates() ([]CertificateRecord, error) {
 		if err := rows.Scan(&r.ID, &r.Domain, &r.DNSProviderID, &r.ACMEEnv, &r.CertPEM, &r.KeyPEM, &r.ExpiresAt, &r.CreatedAt); err != nil {
 			return nil, err
 		}
+		decKey, err := DecryptCredentials(r.KeyPEM)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt certificate %s key: %w", r.ID, err)
+		}
+		r.KeyPEM = decKey
 		list = append(list, r)
 	}
 	return list, nil
@@ -588,6 +611,11 @@ func (s *Store) ListExpiringCertificates(threshold time.Duration) ([]Certificate
 		if err := rows.Scan(&r.ID, &r.Domain, &r.DNSProviderID, &r.ACMEEnv, &r.CertPEM, &r.KeyPEM, &r.ExpiresAt, &r.CreatedAt); err != nil {
 			return nil, err
 		}
+		decKey, err := DecryptCredentials(r.KeyPEM)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt certificate %s key: %w", r.ID, err)
+		}
+		r.KeyPEM = decKey
 		list = append(list, r)
 	}
 	return list, nil
@@ -605,11 +633,16 @@ func (s *Store) UpdateCertificate(id, domain, dnsProviderID, acmeEnv, certPEM, k
 		return fmt.Errorf("failed to parse certificate: %w", err)
 	}
 
+	encryptedKey, err := EncryptCredentials(keyPEM)
+	if err != nil {
+		return fmt.Errorf("encrypt certificate key: %w", err)
+	}
+
 	expiresAt := cert.NotAfter.Unix()
 
 	_, err = s.db.Exec(
 		`UPDATE certificates SET domain = ?, dns_provider_id = ?, acme_env = ?, cert_pem = ?, key_pem = ?, expires_at = ? WHERE id = ?`,
-		domain, dnsProviderID, acmeEnv, certPEM, keyPEM, expiresAt, id,
+		domain, dnsProviderID, acmeEnv, certPEM, encryptedKey, expiresAt, id,
 	)
 	return err
 }
@@ -895,11 +928,10 @@ func (s *Store) GetPVEConfig() (*PVEConfigRecord, error) {
 		return nil, err
 	}
 	dec, err := DecryptCredentials(enc)
-	if err == nil {
-		r.APIToken = dec
-	} else {
-		r.APIToken = enc
+	if err != nil {
+		return nil, fmt.Errorf("decrypt PVE token: %w", err)
 	}
+	r.APIToken = dec
 	r.InsecureTLS = insecInt != 0
 	return &r, nil
 }
@@ -954,11 +986,10 @@ func (s *Store) GetNotionConfig() (*NotionConfigRecord, error) {
 		return nil, err
 	}
 	dec, err := DecryptCredentials(enc)
-	if err == nil {
-		r.APIKey = dec
-	} else {
-		r.APIKey = enc
+	if err != nil {
+		return nil, fmt.Errorf("decrypt Notion API key: %w", err)
 	}
+	r.APIKey = dec
 	return &r, nil
 }
 

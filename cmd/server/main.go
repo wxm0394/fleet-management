@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -44,7 +45,32 @@ var webFS embed.FS
 var configuredServerURL string
 
 var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool { return true },
+	CheckOrigin: checkWebSocketOrigin,
+}
+
+func checkWebSocketOrigin(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
+	}
+	if strings.EqualFold(u.Host, r.Host) {
+		return true
+	}
+	if configuredServerURL != "" {
+		if cfgURL, err := url.Parse(configuredServerURL); err == nil && cfgURL.Host != "" && strings.EqualFold(u.Host, cfgURL.Host) {
+			return true
+		}
+	}
+	return false
+}
+
+type ptyTicket struct {
+	nodeID    string
+	expiresAt time.Time
 }
 
 type ControlPlane struct {
@@ -59,6 +85,7 @@ type ControlPlane struct {
 	lastHistoryWrite sync.Map // key: nodeID (string), value: int64 (unix timestamp)
 	lastOnlineState  sync.Map // key: nodeID (string), value: bool
 	authAttempts     sync.Map // key: client IP (string), value: *authAttempt
+	ptyTickets       sync.Map // key: ticket (string), value: ptyTicket
 	notionAPIKey     string
 	notionDBID       string
 	notionBaseURL    string
@@ -69,6 +96,54 @@ type authAttempt struct {
 	failCount   int
 	lastFail    time.Time
 	lockedUntil time.Time
+}
+
+func (cp *ControlPlane) issuePTYTicket(nodeID string) (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	ticket := hex.EncodeToString(b)
+	cp.ptyTickets.Store(ticket, ptyTicket{
+		nodeID:    nodeID,
+		expiresAt: time.Now().Add(30 * time.Second),
+	})
+	return ticket, nil
+}
+
+func (cp *ControlPlane) consumePTYTicket(ticket, nodeID string) bool {
+	if ticket == "" || nodeID == "" {
+		return false
+	}
+	val, ok := cp.ptyTickets.LoadAndDelete(ticket)
+	if !ok {
+		return false
+	}
+	t := val.(ptyTicket)
+	return t.nodeID == nodeID && time.Now().Before(t.expiresAt)
+}
+
+func extractPTYNodeID(path string) (string, bool) {
+	const prefix = "/api/v1/nodes/"
+	const suffix = "/pty"
+	if !strings.HasPrefix(path, prefix) || !strings.HasSuffix(path, suffix) {
+		return "", false
+	}
+	nodeID := strings.TrimSuffix(strings.TrimPrefix(path, prefix), suffix)
+	if nodeID == "" || strings.Contains(nodeID, "/") {
+		return "", false
+	}
+	return nodeID, true
+}
+
+func securityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; connect-src 'self' ws: wss:; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'")
+		next.ServeHTTP(w, r)
+	})
 }
 
 func generateRandomPassword(length int) string {
@@ -89,17 +164,18 @@ func generateRandomPassword(length int) string {
 
 func (cp *ControlPlane) extractClientIP(r *http.Request, trustProxy bool) string {
 	if trustProxy {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			parts := strings.Split(xff, ",")
-			firstIP := strings.TrimSpace(parts[0])
-			if net.ParseIP(firstIP) != nil {
-				return firstIP
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			if net.ParseIP(xri) != nil {
+				return xri
 			}
 		}
-		if xri := r.Header.Get("X-Real-IP"); xri != "" {
-			ipStr := strings.TrimSpace(xri)
-			if net.ParseIP(ipStr) != nil {
-				return ipStr
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				ipStr := strings.TrimSpace(parts[i])
+				if net.ParseIP(ipStr) != nil {
+					return ipStr
+				}
 			}
 		}
 	}
@@ -133,20 +209,13 @@ func adminAuthMiddleware(cp *ControlPlane, adminPassword string, trustProxy bool
 			return
 		}
 
-		// Verify API requests via HTTP Basic Auth or Authorization: Bearer <adminPassword> or X-Admin-Key
+		// Verify API requests via Authorization: Bearer <adminPassword> or X-Admin-Key
 		authenticated := false
-		user, pass, ok := r.BasicAuth()
-		if ok && (subtle.ConstantTimeCompare([]byte(pass), []byte(adminPassword)) == 1 || subtle.ConstantTimeCompare([]byte(user), []byte(adminPassword)) == 1) {
-			authenticated = true
-		}
-
-		if !authenticated {
-			authHeader := r.Header.Get("Authorization")
-			if strings.HasPrefix(authHeader, "Bearer ") {
-				token := strings.TrimPrefix(authHeader, "Bearer ")
-				if subtle.ConstantTimeCompare([]byte(token), []byte(adminPassword)) == 1 {
-					authenticated = true
-				}
+		authHeader := r.Header.Get("Authorization")
+		if strings.HasPrefix(authHeader, "Bearer ") {
+			token := strings.TrimPrefix(authHeader, "Bearer ")
+			if subtle.ConstantTimeCompare([]byte(token), []byte(adminPassword)) == 1 {
+				authenticated = true
 			}
 		}
 
@@ -157,15 +226,13 @@ func adminAuthMiddleware(cp *ControlPlane, adminPassword string, trustProxy bool
 			}
 		}
 
-		// Browser WebSocket connections (e.g. WebSSH /api/v1/nodes/{id}/pty) cannot send custom X-Admin-Key headers;
-		// allow ?admin_key= or ?token= query parameter authentication on PTY/WebSocket endpoints.
-		if !authenticated && (strings.HasSuffix(r.URL.Path, "/pty") || strings.EqualFold(r.Header.Get("Upgrade"), "websocket")) {
-			qKey := r.URL.Query().Get("admin_key")
-			if qKey == "" {
-				qKey = r.URL.Query().Get("token")
-			}
-			if qKey != "" && subtle.ConstantTimeCompare([]byte(qKey), []byte(adminPassword)) == 1 {
-				authenticated = true
+		// Browser WebSocket connections (WebSSH /api/v1/nodes/{id}/pty) authenticate via a short-lived
+		// single-use ticket issued by POST /api/v1/nodes/{id}/pty-ticket instead of passing admin_key in URLs.
+		if !authenticated {
+			if ptyNodeID, ok := extractPTYNodeID(r.URL.Path); ok {
+				if qTicket := r.URL.Query().Get("ticket"); cp.consumePTYTicket(qTicket, ptyNodeID) {
+					authenticated = true
+				}
 			}
 		}
 
@@ -176,7 +243,6 @@ func adminAuthMiddleware(cp *ControlPlane, adminPassword string, trustProxy bool
 		}
 
 		cp.recordAuthFailure(clientIP)
-		w.Header().Set("WWW-Authenticate", `Basic realm="Fleet Management Admin"`)
 		http.Error(w, "Unauthorized: Admin Authentication Required", http.StatusUnauthorized)
 	})
 }
@@ -191,15 +257,18 @@ func (cp *ControlPlane) checkAuthLockout(ip string) (bool, int) {
 	defer attempt.mu.Unlock()
 
 	now := time.Now()
-	if !attempt.lockedUntil.IsZero() && now.Before(attempt.lockedUntil) {
-		retryAfter := int(time.Until(attempt.lockedUntil).Seconds()) + 1
-		if retryAfter < 1 {
-			retryAfter = 1
+	if !attempt.lockedUntil.IsZero() {
+		if now.Before(attempt.lockedUntil) {
+			retryAfter := int(time.Until(attempt.lockedUntil).Seconds()) + 1
+			if retryAfter < 1 {
+				retryAfter = 1
+			}
+			return true, retryAfter
 		}
-		return true, retryAfter
+		// Lockout window expired; clear counter
+		attempt.failCount = 0
+		attempt.lockedUntil = time.Time{}
 	}
-	attempt.failCount = 0
-	attempt.lockedUntil = time.Time{}
 	return false, 0
 }
 
@@ -244,6 +313,13 @@ func startAuthAttemptCleaner(cp *ControlPlane) {
 			}
 			return true
 		})
+		cp.ptyTickets.Range(func(key, value any) bool {
+			t := value.(ptyTicket)
+			if now.After(t.expiresAt) {
+				cp.ptyTickets.Delete(key)
+			}
+			return true
+		})
 	}
 }
 
@@ -266,8 +342,10 @@ func main() {
 	}
 
 	adminPass := os.Getenv("FLEET_ADMIN_PASS")
+	generatedAdminPass := false
 	if adminPass == "" {
 		adminPass = generateRandomPassword(16)
+		generatedAdminPass = true
 		log.Println("[INFO] No FLEET_ADMIN_PASS set, auto-generated random admin password. Keep it safe!")
 	}
 
@@ -277,10 +355,7 @@ func main() {
 	}
 
 	notionAPIKey := os.Getenv("NOTION_API_KEY")
-	notionDBID := os.Getenv("NOTION_DATABASE_ID")
-	if notionDBID == "" {
-		notionDBID = "41918af3-0b67-8152-86a8-000b7b516d50"
-	}
+	notionDBID := strings.TrimSpace(os.Getenv("NOTION_DATABASE_ID"))
 	if notionAPIKey == "" {
 		log.Println("[INFO] NOTION_API_KEY not set; /api/v1/resources/sync-notion will return 503 until it is configured.")
 	}
@@ -291,10 +366,6 @@ func main() {
 		notionAPIKey: notionAPIKey,
 		notionDBID:   notionDBID,
 	}
-	bootToken, err := db.CreateBootstrapToken(24 * time.Hour)
-	if err != nil {
-		log.Fatalf("token err: %v", err)
-	}
 
 	go startMetricsCollector(cp)
 	go startFailoverInspector(cp)
@@ -302,8 +373,20 @@ func main() {
 	go startAuthAttemptCleaner(cp)
 
 	log.Println("====================================================")
-	log.Printf("Admin Password: %s", adminPass)
-	log.Printf("Bootstrap Token: %s", bootToken)
+	if generatedAdminPass {
+		log.Printf("Auto-generated Admin Password: %s", adminPass)
+	} else {
+		log.Println("Admin Password: loaded from FLEET_ADMIN_PASS (redacted from logs)")
+	}
+	if strings.EqualFold(os.Getenv("FLEET_PRINT_BOOTSTRAP_TOKEN"), "true") {
+		bootToken, err := db.CreateBootstrapToken(1 * time.Hour)
+		if err != nil {
+			log.Fatalf("token err: %v", err)
+		}
+		log.Printf("Bootstrap Token (1h): %s", bootToken)
+	} else {
+		log.Println("Bootstrap Token: create one via POST /api/v1/tokens or the Dashboard UI")
+	}
 	log.Printf("Control Plane listening on %s", *addr)
 
 	tlsCertPath := *tlsCert
@@ -350,6 +433,7 @@ func main() {
 	mux.HandleFunc("POST /api/v1/pve/config", cp.handlePVEConfig)
 	mux.HandleFunc("POST /api/v1/pve/guests/{node}/{type}/{vmid}/action", cp.handlePVEGuestAction)
 	mux.HandleFunc("POST /api/v1/nodes/{id}/exec", cp.handleNodeExec)
+	mux.HandleFunc("POST /api/v1/nodes/{id}/pty-ticket", cp.handleCreatePTYTicket)
 	mux.HandleFunc("GET /api/v1/nodes/{id}/pty", cp.handleNodePTY)
 	mux.HandleFunc("/api/v1/dns-providers", cp.handleDNSProviders)
 	mux.HandleFunc("/api/v1/certificates", cp.handleCertificates)
@@ -364,7 +448,7 @@ func main() {
 	mux.HandleFunc("POST /api/v1/stacks", cp.handleCreateStack)
 	mux.HandleFunc("POST /api/v1/nodes/{id}/keepalive", cp.handleNodeKeepalive)
 
-	handler := adminAuthMiddleware(cp, adminPass, trustProxy, mux)
+	handler := securityHeadersMiddleware(adminAuthMiddleware(cp, adminPass, trustProxy, mux))
 
 	go func() {
 		if tlsCertPath != "" && tlsKeyPath != "" {
@@ -1381,7 +1465,29 @@ func (cp *ControlPlane) handleNodeExec(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.Copy(w, io.LimitReader(resp.Body, 4<<20))
 }
 
+func (cp *ControlPlane) handleCreatePTYTicket(w http.ResponseWriter, r *http.Request) {
+	nodeID := r.PathValue("id")
+	if nodeID == "" {
+		http.Error(w, "missing node id", http.StatusBadRequest)
+		return
+	}
+	ticket, err := cp.issuePTYTicket(nodeID)
+	if err != nil {
+		http.Error(w, "failed to issue pty ticket", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ticket":     ticket,
+		"expires_in": 30,
+	})
+}
+
 func (cp *ControlPlane) handleNodePTY(w http.ResponseWriter, r *http.Request) {
+	if !checkWebSocketOrigin(r) {
+		http.Error(w, "Forbidden: invalid WebSocket Origin", http.StatusForbidden)
+		return
+	}
 	nodeID := r.PathValue("id")
 	val, ok := cp.sessions.Load(nodeID)
 	if !ok {
@@ -1390,14 +1496,33 @@ func (cp *ControlPlane) handleNodePTY(w http.ResponseWriter, r *http.Request) {
 	}
 	session := val.(*yamux.Session)
 
-	targetURL, _ := url.Parse("http://agent/rpc/pty")
-	proxy := httputil.NewSingleHostReverseProxy(targetURL)
-	proxy.Transport = &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return session.Open()
+	proxy := &httputil.ReverseProxy{
+		Director: func(req *http.Request) {
+			req.URL.Scheme = "http"
+			req.URL.Host = "agent"
+			req.URL.Path = "/rpc/pty"
+			req.URL.RawPath = ""
+			req.URL.RawQuery = ""
+			req.Host = "agent"
+			req.Header.Del("Authorization")
+			req.Header.Del("X-Admin-Key")
+			req.Header.Del("Cookie")
+		},
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return session.Open()
+			},
 		},
 	}
 	proxy.ServeHTTP(w, r)
+}
+
+type dnsProviderPublicView struct {
+	ID                    string `json:"id"`
+	Name                  string `json:"name"`
+	ProviderType          string `json:"provider_type"`
+	CredentialsConfigured bool   `json:"credentials_configured"`
+	CreatedAt             int64  `json:"created_at"`
 }
 
 func (cp *ControlPlane) handleDNSProviders(w http.ResponseWriter, r *http.Request) {
@@ -1408,8 +1533,18 @@ func (cp *ControlPlane) handleDNSProviders(w http.ResponseWriter, r *http.Reques
 			http.Error(w, err.Error(), 500)
 			return
 		}
+		views := make([]dnsProviderPublicView, 0, len(providers))
+		for _, p := range providers {
+			views = append(views, dnsProviderPublicView{
+				ID:                    p.ID,
+				Name:                  p.Name,
+				ProviderType:          p.ProviderType,
+				CredentialsConfigured: strings.TrimSpace(p.CredentialsJSON) != "",
+				CreatedAt:             p.CreatedAt,
+			})
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(providers)
+		_ = json.NewEncoder(w).Encode(views)
 	case http.MethodPost:
 		var req struct {
 			Name            string `json:"name"`
@@ -1437,6 +1572,9 @@ func (cp *ControlPlane) handleCertificates(w http.ResponseWriter, r *http.Reques
 		if err != nil {
 			http.Error(w, err.Error(), 500)
 			return
+		}
+		for i := range certs {
+			certs[i].KeyPEM = ""
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(certs)
@@ -1805,7 +1943,7 @@ func (cp *ControlPlane) resolvePVEConfig() pve.Config {
 		}
 	}
 	return pve.Config{
-		Name:        "家里 PVE 主机 (AMD 5700G 16GB)",
+		Name:        "Proxmox VE Host",
 		APIURL:      "https://127.0.0.1:8006",
 		InsecureTLS: true,
 		Configured:  false,
@@ -1863,7 +2001,7 @@ func (cp *ControlPlane) handlePVEConfig(w http.ResponseWriter, r *http.Request) 
 	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
-		name = "家里 PVE 主机 (AMD 5700G 16GB)"
+		name = "Proxmox VE Host"
 	}
 	insec := true
 	if req.InsecureTLS != nil {

@@ -56,7 +56,7 @@
             <button id="tab-nodes" class="tab-btn active border-b-2 border-blue-600 text-blue-400 font-medium pb-2 px-1">Nodes</button>
             <button id="tab-dns" class="tab-btn border-b-2 border-transparent text-gray-400 hover:text-gray-200 font-medium pb-2 px-1">DNS &amp; ACME</button>
             <button id="tab-routes" class="tab-btn border-b-2 border-transparent text-gray-400 hover:text-gray-200 font-medium pb-2 px-1">Proxy Routes</button>
-            <button id="tab-pve" class="tab-btn border-b-2 border-transparent text-gray-400 hover:text-gray-200 font-medium pb-2 px-1">Proxmox VE (16G Host)</button>
+            <button id="tab-pve" class="tab-btn border-b-2 border-transparent text-gray-400 hover:text-gray-200 font-medium pb-2 px-1">Proxmox VE</button>
             <button id="tab-stacks" class="tab-btn border-b-2 border-transparent text-gray-400 hover:text-gray-200 font-medium pb-2 px-1">Docker Compose</button>
             <button id="tab-free-resources" class="tab-btn border-b-2 border-transparent text-gray-400 hover:text-gray-200 font-medium pb-2 px-1">Free Resources</button>
         </div>
@@ -437,6 +437,28 @@
         let cachedNodes = [];
         let cachedResources = [];
 
+        function escapeHTML(val) {
+            return String(val ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        function safeHTTPURL(raw) {
+            if (!raw || typeof raw !== 'string') return '';
+            const trimmed = raw.trim();
+            if (!trimmed) return '';
+            try {
+                const parsed = new URL(trimmed, window.location.origin);
+                if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+                    return parsed.href;
+                }
+            } catch (_) {}
+            return '';
+        }
+
         function getAdminKey() {
             if (!adminKey) {
                 const key = prompt('Please enter Admin Password:');
@@ -648,24 +670,25 @@
                     : (resource.status === '待续' || resource.status === '待领'
                         ? 'bg-amber-900/60 text-amber-300 border border-amber-700/50'
                         : 'bg-red-900/60 text-red-300 border border-red-700/50');
+                const safeLink = safeHTTPURL(resource.link);
                 const probeBadge = resource.http_status !== undefined
-                    ? `<div class="mt-1 font-mono text-xs ${resource.reachable ? 'text-emerald-400' : 'text-red-400'}">${resource.link ? (resource.reachable ? `🟢 HTTP ${resource.http_status} (${resource.latency_ms}ms)` : '🔴 Unreachable') : 'Local / No URL'}</div>`
+                    ? `<div class="mt-1 font-mono text-xs ${resource.reachable ? 'text-emerald-400' : 'text-red-400'}">${safeLink ? (resource.reachable ? `🟢 HTTP ${escapeHTML(resource.http_status)} (${escapeHTML(resource.latency_ms)}ms)` : '🔴 Unreachable') : 'Local / No URL'}</div>`
                     : '';
                 const row = document.createElement('tr');
                 row.className = 'hover:bg-gray-800/70 transition-colors';
                 row.innerHTML = `
-                    <td class="border-b border-gray-700/80 p-2.5 font-semibold text-white whitespace-nowrap">${resource.name}</td>
-                    <td class="border-b border-gray-700/80 p-2.5 text-xs text-gray-300 whitespace-nowrap">${resource.category}</td>
+                    <td class="border-b border-gray-700/80 p-2.5 font-semibold text-white whitespace-nowrap">${escapeHTML(resource.name)}</td>
+                    <td class="border-b border-gray-700/80 p-2.5 text-xs text-gray-300 whitespace-nowrap">${escapeHTML(resource.category)}</td>
                     <td class="border-b border-gray-700/80 p-2.5 whitespace-nowrap">
                         <span class="px-2 py-0.5 rounded text-xs font-medium ${statusBadgeClass}">
-                            ${resource.status}${resource.remaining_days !== undefined ? ` (${resource.remaining_days}d)` : ''}
+                            ${escapeHTML(resource.status)}${resource.remaining_days !== undefined ? ` (${escapeHTML(resource.remaining_days)}d)` : ''}
                         </span>
                     </td>
-                    <td class="border-b border-gray-700/80 p-2.5 text-xs text-gray-200">${resource.quota || '-'}${probeBadge}</td>
-                    <td class="border-b border-gray-700/80 p-2.5 text-xs text-gray-300 max-w-md">${resource.note || '-'}</td>
+                    <td class="border-b border-gray-700/80 p-2.5 text-xs text-gray-200">${escapeHTML(resource.quota || '-')}${probeBadge}</td>
+                    <td class="border-b border-gray-700/80 p-2.5 text-xs text-gray-300 max-w-md">${escapeHTML(resource.note || '-')}</td>
                     <td class="border-b border-gray-700/80 p-2.5 whitespace-nowrap space-x-2">
-                        ${resource.link ? `<a href="${resource.link}" target="_blank" rel="noopener" class="text-blue-400 hover:text-blue-300 underline text-xs font-medium">Open ↗</a>` : '<span class="text-gray-500">-</span>'}
-                        ${resource.id ? `<button type="button" onclick="syncSingleResourceToNotion('${resource.id}')" class="bg-gray-700 hover:bg-emerald-700 text-gray-200 px-1.5 py-0.5 rounded text-[11px]" title="Sync this item to Notion">🔄</button>` : ''}
+                        ${safeLink ? `<a href="${escapeHTML(safeLink)}" target="_blank" rel="noopener noreferrer" class="text-blue-400 hover:text-blue-300 underline text-xs font-medium">Open ↗</a>` : '<span class="text-gray-500">-</span>'}
+                        ${resource.id ? `<button type="button" data-sync-resource-id="${escapeHTML(resource.id)}" class="bg-gray-700 hover:bg-emerald-700 text-gray-200 px-1.5 py-0.5 rounded text-[11px]" title="Sync this item to Notion">🔄</button>` : ''}
                     </td>
                 `;
                 tableBody.appendChild(row);
@@ -726,26 +749,27 @@
                     : (resource.status === '待续' || resource.status === '待领'
                         ? 'bg-amber-900/60 text-amber-300 border border-amber-700/50'
                         : 'bg-red-900/60 text-red-300 border border-red-700/50');
+                const safeLink = safeHTTPURL(resource.link);
                 const probeBadge = resource.http_status !== undefined
-                    ? `<div class="mt-1 font-mono text-xs ${resource.reachable ? 'text-emerald-400' : 'text-red-400'}">${resource.link ? (resource.reachable ? `🟢 HTTP ${resource.http_status} (${resource.latency_ms}ms)` : '🔴 Unreachable') : 'Local / No URL'}</div>`
+                    ? `<div class="mt-1 font-mono text-xs ${resource.reachable ? 'text-emerald-400' : 'text-red-400'}">${safeLink ? (resource.reachable ? `🟢 HTTP ${escapeHTML(resource.http_status)} (${escapeHTML(resource.latency_ms)}ms)` : '🔴 Unreachable') : 'Local / No URL'}</div>`
                     : '';
                 const alloc = parseAlloc(resource);
                 const card = document.createElement('div');
                 card.className = 'bg-gray-800 border border-gray-700 rounded-xl p-4';
                 card.innerHTML = `
                     <div class="flex items-baseline justify-between gap-2">
-                        <span class="font-bold text-white">${resource.name}</span>
-                        <span class="px-2 py-0.5 rounded text-xs font-medium ${statusBadgeClass}">${resource.status}${resource.remaining_days !== undefined ? ` (${resource.remaining_days}d)` : ''}</span>
+                        <span class="font-bold text-white">${escapeHTML(resource.name)}</span>
+                        <span class="px-2 py-0.5 rounded text-xs font-medium ${statusBadgeClass}">${escapeHTML(resource.status)}${resource.remaining_days !== undefined ? ` (${escapeHTML(resource.remaining_days)}d)` : ''}</span>
                     </div>
-                    <div class="text-xs text-gray-400 mt-1">${resource.category || ''}</div>
+                    <div class="text-xs text-gray-400 mt-1">${escapeHTML(resource.category || '')}</div>
                     <div class="mt-2 space-y-1 text-xs">
-                        <div class="flex justify-between"><span class="text-gray-400">CPU</span><span class="text-gray-200 font-mono">${alloc.cpu}</span></div>
-                        <div class="flex justify-between"><span class="text-gray-400">Mem</span><span class="text-gray-200 font-mono">${alloc.mem}</span></div>
-                        <div class="flex justify-between"><span class="text-gray-400">Disk</span><span class="text-gray-200 font-mono">${alloc.disk}</span></div>
+                        <div class="flex justify-between"><span class="text-gray-400">CPU</span><span class="text-gray-200 font-mono">${escapeHTML(alloc.cpu)}</span></div>
+                        <div class="flex justify-between"><span class="text-gray-400">Mem</span><span class="text-gray-200 font-mono">${escapeHTML(alloc.mem)}</span></div>
+                        <div class="flex justify-between"><span class="text-gray-400">Disk</span><span class="text-gray-200 font-mono">${escapeHTML(alloc.disk)}</span></div>
                     </div>
-                    <div class="text-xs text-gray-200 mt-1">${resource.quota || '-'}${probeBadge}</div>
-                    ${resource.note ? `<div class="text-xs text-gray-400 mt-1">${resource.note}</div>` : ''}
-                    ${resource.link ? `<a href="${resource.link}" target="_blank" rel="noopener" class="text-blue-400 hover:text-blue-300 underline text-xs font-medium">Open ↗</a>` : ''}
+                    <div class="text-xs text-gray-200 mt-1">${escapeHTML(resource.quota || '-')}${probeBadge}</div>
+                    ${resource.note ? `<div class="text-xs text-gray-400 mt-1">${escapeHTML(resource.note)}</div>` : ''}
+                    ${safeLink ? `<a href="${escapeHTML(safeLink)}" target="_blank" rel="noopener noreferrer" class="text-blue-400 hover:text-blue-300 underline text-xs font-medium">Open ↗</a>` : ''}
                 `;
                 grid.appendChild(card);
             });
@@ -755,17 +779,17 @@
         const nodeTemplate = (node) => {
             let tagsHTML = '';
             if (node.tags && Array.isArray(node.tags) && node.tags.length > 0) {
-                tagsHTML = node.tags.map(t => `<span class="text-xs bg-gray-700 text-gray-200 rounded px-1.5 py-0.5">${t}</span>`).join('');
+                tagsHTML = node.tags.map(t => `<span class="text-xs bg-gray-700 text-gray-200 rounded px-1.5 py-0.5">${escapeHTML(t)}</span>`).join('');
             } else if (typeof node.tags === 'string' && node.tags.length > 0) {
                 try {
                     const parsedTags = JSON.parse(node.tags);
                     if (Array.isArray(parsedTags) && parsedTags.length > 0) {
-                        tagsHTML = parsedTags.map(t => `<span class="text-xs bg-gray-700 text-gray-200 rounded px-1.5 py-0.5">${t}</span>`).join('');
+                        tagsHTML = parsedTags.map(t => `<span class="text-xs bg-gray-700 text-gray-200 rounded px-1.5 py-0.5">${escapeHTML(t)}</span>`).join('');
                     } else {
                         tagsHTML = '<span class="text-gray-500 text-xs">none</span>';
                     }
                 } catch(e) {
-                    tagsHTML = `<span class="text-xs bg-gray-700 text-gray-200 rounded px-1.5 py-0.5">${node.tags}</span>`;
+                    tagsHTML = `<span class="text-xs bg-gray-700 text-gray-200 rounded px-1.5 py-0.5">${escapeHTML(node.tags)}</span>`;
                 }
             } else {
                 tagsHTML = '<span class="text-gray-500 text-xs">none</span>';
@@ -800,18 +824,18 @@
             return `
                 <div class="bg-gray-800 p-4 rounded-lg shadow-lg hover:shadow-xl transition-shadow border border-gray-700/70">
                     <div class="flex justify-between items-center mb-2">
-                        <h2 class="text-lg font-bold truncate" title="${node.hostname}">${node.hostname}</h2>
-                        <span class="text-xs text-gray-500 font-mono truncate cursor-pointer" title="Click to copy full UUID: ${node.id}" onclick="navigator.clipboard?.writeText('${node.id}')">${node.id.substring(0, 8)}...</span>
+                        <h2 class="text-lg font-bold truncate" title="${escapeHTML(node.hostname)}">${escapeHTML(node.hostname)}</h2>
+                        <span class="text-xs text-gray-500 font-mono truncate cursor-pointer" title="Click to copy full UUID: ${escapeHTML(node.id)}" data-node-action="copy-id" data-node-id="${escapeHTML(node.id)}">${escapeHTML(String(node.id || '').substring(0, 8))}...</span>
                     </div>
                     <div class="text-sm text-gray-400 mb-2 flex justify-between">
-                        <span>${node.os}/${node.arch}</span>
-                        ${cpuTemp > 0 ? `<span class="text-xs text-amber-400 font-mono">${cpuTemp.toFixed(1)}°C</span>` : ''}
+                        <span>${escapeHTML(node.os)}/${escapeHTML(node.arch)}</span>
+                        ${cpuTemp > 0 ? `<span class="text-xs text-amber-400 font-mono">${Number(cpuTemp).toFixed(1)}°C</span>` : ''}
                     </div>
                     <div class="flex items-center justify-between mb-2">
                         <div class="flex items-center gap-2">
                             <span class="inline-block w-2 h-2 rounded-full ${statusColor}"></span>
                             <span class="text-sm">${node.online ? 'Online' : 'Offline'}</span>
-                            ${node.circuit_state ? `<span class="text-[11px] font-mono px-1.5 py-0.5 rounded ${node.circuit_state === 'open' ? 'bg-red-900/70 text-red-300' : 'bg-teal-900/60 text-teal-300'}">${node.circuit_state} · w=${node.adaptive_weight ?? 1}x</span>` : ''}
+                            ${node.circuit_state ? `<span class="text-[11px] font-mono px-1.5 py-0.5 rounded ${node.circuit_state === 'open' ? 'bg-red-900/70 text-red-300' : 'bg-teal-900/60 text-teal-300'}">${escapeHTML(node.circuit_state)} · w=${escapeHTML(node.adaptive_weight ?? 1)}x</span>` : ''}
                         </div>
                         <span class="text-xs text-gray-400 font-mono metric-value">↓ ${fmtRate(netRx)} · ↑ ${fmtRate(netTx)}</span>
                     </div>
@@ -848,8 +872,8 @@
                             ${tagsHTML}
                         </div>
                     </div>
-                    <button class="bg-purple-600 hover:bg-purple-700 text-white font-bold py-1.5 px-3 rounded text-sm w-full" onclick="openTerminal('${node.id}')">WebSSH Terminal</button>
-                    <button class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-1.5 px-3 rounded text-sm w-full mt-1.5" onclick='editNodeTags("${node.id}", ${JSON.stringify(node.tags || [])})'>Edit Tags</button>
+                    <button type="button" class="bg-purple-600 hover:bg-purple-700 text-white font-bold py-1.5 px-3 rounded text-sm w-full" data-node-action="open-terminal" data-node-id="${escapeHTML(node.id)}">WebSSH Terminal</button>
+                    <button type="button" class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-1.5 px-3 rounded text-sm w-full mt-1.5" data-node-action="edit-tags" data-node-id="${escapeHTML(node.id)}">Edit Tags</button>
                 </div>
             `;
         };
@@ -864,7 +888,7 @@
                 nodesContainer.innerHTML = cachedNodes.map(node => nodeTemplate(node)).join('');
                 const datalist = document.getElementById('route-nodes-datalist');
                 if (datalist) {
-                    datalist.innerHTML = cachedNodes.map(n => `<option value="${n.id}">${n.hostname} (${n.online ? 'online' : 'offline'})</option>`).join('');
+                    datalist.innerHTML = cachedNodes.map(n => `<option value="${escapeHTML(n.id)}">${escapeHTML(n.hostname)} (${n.online ? 'online' : 'offline'})</option>`).join('');
                 }
             } catch (error) {
                 console.error('Error fetching nodes:', error);
@@ -969,7 +993,7 @@
         let terminal = null;
         let socket = null;
 
-        function openTerminal(nodeId) {
+        async function openTerminal(nodeId) {
             const modal = document.getElementById('terminal-modal');
             modal.classList.remove('hidden');
 
@@ -998,10 +1022,20 @@
                 socket = null;
             }
 
+            const ticketRes = await apiFetch(`/api/v1/nodes/${encodeURIComponent(nodeId)}/pty-ticket`, { method: 'POST' });
+            if (!ticketRes.ok) {
+                terminal.write(`\r\nFailed to authorize terminal session (HTTP ${ticketRes.status})\r\n`);
+                return;
+            }
+            const ticketData = await ticketRes.json();
+            if (!ticketData.ticket) {
+                terminal.write('\r\nServer did not issue a PTY ticket\r\n');
+                return;
+            }
+
             const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
             const host = window.location.host;
-            const key = getAdminKey() || '';
-            socket = new WebSocket(`${protocol}//${host}/api/v1/nodes/${nodeId}/pty?admin_key=${encodeURIComponent(key)}`);
+            socket = new WebSocket(`${protocol}//${host}/api/v1/nodes/${encodeURIComponent(nodeId)}/pty?ticket=${encodeURIComponent(ticketData.ticket)}`);
 
             socket.onopen = () => {
                 terminal.write('\r\nConnected to node terminal\r\n');
@@ -1030,12 +1064,12 @@
                 if (listEl) {
                     listEl.innerHTML = providers.length === 0
                         ? '<div class="text-gray-500">No DNS providers saved yet.</div>'
-                        : providers.map(p => `<div class="flex justify-between bg-gray-800 px-2.5 py-1.5 rounded border border-gray-700"><span><strong>${p.name}</strong> (${p.provider_type})</span><span class="font-mono text-gray-400">${p.id.slice(0, 8)}</span></div>`).join('');
+                        : providers.map(p => `<div class="flex justify-between bg-gray-800 px-2.5 py-1.5 rounded border border-gray-700"><span><strong>${escapeHTML(p.name)}</strong> (${escapeHTML(p.provider_type)})</span><span class="font-mono text-gray-400">${escapeHTML(String(p.id || '').slice(0, 8))}</span></div>`).join('');
                 }
                 if (selectEl) {
                     selectEl.innerHTML = providers.length === 0
                         ? '<option value="">-- Add a DNS Provider first --</option>'
-                        : providers.map(p => `<option value="${p.id}">${p.name} (${p.provider_type})</option>`).join('');
+                        : providers.map(p => `<option value="${escapeHTML(p.id)}">${escapeHTML(p.name)} (${escapeHTML(p.provider_type)})</option>`).join('');
                 }
             } catch (error) {
                 console.error('Error fetching DNS providers:', error);
@@ -1052,11 +1086,11 @@
                 if (listEl) {
                     listEl.innerHTML = certs.length === 0
                         ? '<div class="text-gray-500">No certificates issued yet.</div>'
-                        : certs.map(c => `<div class="flex justify-between bg-gray-800 px-2.5 py-1.5 rounded border border-gray-700"><span><strong>${c.domain}</strong> (${c.acme_env || 'auto'})</span><span class="font-mono text-gray-400">${c.id.slice(0, 8)}</span></div>`).join('');
+                        : certs.map(c => `<div class="flex justify-between bg-gray-800 px-2.5 py-1.5 rounded border border-gray-700"><span><strong>${escapeHTML(c.domain)}</strong> (${escapeHTML(c.acme_env || 'auto')})</span><span class="font-mono text-gray-400">${escapeHTML(String(c.id || '').slice(0, 8))}</span></div>`).join('');
                 }
                 if (routeCertSelect) {
                     routeCertSelect.innerHTML = '<option value="">None (HTTP / Auto)</option>' +
-                        certs.map(c => `<option value="${c.id}">${c.domain} (${c.id.slice(0, 8)})</option>`).join('');
+                        certs.map(c => `<option value="${escapeHTML(c.id)}">${escapeHTML(c.domain)} (${escapeHTML(String(c.id || '').slice(0, 8))})</option>`).join('');
                 }
             } catch (error) {
                 console.error('Error fetching certificates:', error);
@@ -1144,11 +1178,11 @@
             }
             tbody.innerHTML = routes.map(r => `
                 <tr class="hover:bg-gray-700/40">
-                    <td class="border-b border-gray-700 p-2 font-semibold">${r.domain}</td>
-                    <td class="border-b border-gray-700 p-2 font-mono text-gray-300">${r.node_id}</td>
-                    <td class="border-b border-gray-700 p-2 font-mono text-blue-300">${r.upstream}</td>
+                    <td class="border-b border-gray-700 p-2 font-semibold">${escapeHTML(r.domain)}</td>
+                    <td class="border-b border-gray-700 p-2 font-mono text-gray-300">${escapeHTML(r.node_id)}</td>
+                    <td class="border-b border-gray-700 p-2 font-mono text-blue-300">${escapeHTML(r.upstream)}</td>
                     <td class="border-b border-gray-700 p-2">
-                        <span class="px-2 py-0.5 rounded text-xs ${r.sync_status === 'synced' ? 'bg-green-900/60 text-green-300' : 'bg-amber-900/60 text-amber-300'}">${r.sync_status || 'pending'}</span>
+                        <span class="px-2 py-0.5 rounded text-xs ${r.sync_status === 'synced' ? 'bg-green-900/60 text-green-300' : 'bg-amber-900/60 text-amber-300'}">${escapeHTML(r.sync_status || 'pending')}</span>
                     </td>
                 </tr>
             `).join('');
@@ -1190,10 +1224,10 @@
             container.innerHTML = stacks.map(s => `
                 <div class="bg-gray-900 border border-gray-700 rounded p-3 flex justify-between items-center">
                     <div>
-                        <span class="font-bold text-white">${s.name}</span>
-                        <span class="ml-2 text-gray-400">target: <code class="text-teal-300">${s.target_tag || 'all'}</code></span>
+                        <span class="font-bold text-white">${escapeHTML(s.name)}</span>
+                        <span class="ml-2 text-gray-400">target: <code class="text-teal-300">${escapeHTML(s.target_tag || 'all')}</code></span>
                     </div>
-                    <span class="px-2 py-0.5 rounded text-xs font-semibold ${s.status === 'deployed' ? 'bg-green-900/60 text-green-300' : (s.status === 'failed' ? 'bg-red-900/60 text-red-300' : 'bg-gray-700 text-gray-300')}">${s.status || 'pending'}</span>
+                    <span class="px-2 py-0.5 rounded text-xs font-semibold ${s.status === 'deployed' ? 'bg-green-900/60 text-green-300' : (s.status === 'failed' ? 'bg-red-900/60 text-red-300' : 'bg-gray-700 text-gray-300')}">${escapeHTML(s.status || 'pending')}</span>
                 </div>
             `).join('');
         }
@@ -1243,14 +1277,14 @@
                     hostDiv.innerHTML = (data.hosts || []).map(h => `
                         <div class="bg-gray-900 border border-gray-700 rounded-lg p-4 flex flex-wrap items-center justify-between gap-4">
                             <div>
-                                <div class="text-sm font-bold text-white">PVE Node: ${h.node} (${h.status})</div>
-                                <div class="text-xs text-gray-400 mt-0.5">LXC: ${h.running_lxc}/${h.total_lxc} running · QEMU VM: ${h.running_qemu}/${h.total_qemu} running</div>
+                                <div class="text-sm font-bold text-white">PVE Node: ${escapeHTML(h.node)} (${escapeHTML(h.status)})</div>
+                                <div class="text-xs text-gray-400 mt-0.5">LXC: ${escapeHTML(h.running_lxc)}/${escapeHTML(h.total_lxc)} running · QEMU VM: ${escapeHTML(h.running_qemu)}/${escapeHTML(h.total_qemu)} running</div>
                             </div>
                             <div class="flex flex-wrap gap-6 text-xs font-mono">
-                                <div><span class="text-gray-400">CPU:</span> <strong class="text-blue-400">${h.cpu_percent}%</strong> (${h.max_cpu} cores)</div>
-                                <div><span class="text-gray-400">Host RAM:</span> <strong class="text-green-400">${h.mem_used_mb} / ${h.mem_total_mb} MB</strong> (${h.mem_percent}%)</div>
-                                <div><span class="text-gray-400">Guest Allocated:</span> <strong class="text-amber-400">${h.allocated_guest_mem_mb} MB</strong></div>
-                                <div><span class="text-gray-400">Free Headroom:</span> <strong class="text-teal-400">${h.free_headroom_mem_mb} MB</strong></div>
+                                <div><span class="text-gray-400">CPU:</span> <strong class="text-blue-400">${escapeHTML(h.cpu_percent)}%</strong> (${escapeHTML(h.max_cpu)} cores)</div>
+                                <div><span class="text-gray-400">Host RAM:</span> <strong class="text-green-400">${escapeHTML(h.mem_used_mb)} / ${escapeHTML(h.mem_total_mb)} MB</strong> (${escapeHTML(h.mem_percent)}%)</div>
+                                <div><span class="text-gray-400">Guest Allocated:</span> <strong class="text-amber-400">${escapeHTML(h.allocated_guest_mem_mb)} MB</strong></div>
+                                <div><span class="text-gray-400">Free Headroom:</span> <strong class="text-teal-400">${escapeHTML(h.free_headroom_mem_mb)} MB</strong></div>
                             </div>
                         </div>
                     `).join('');
@@ -1259,25 +1293,25 @@
                 const tbody = document.getElementById('pve-guests-table');
                 if (tbody) {
                     if (!data.guests || data.guests.length === 0) {
-                        tbody.innerHTML = `<tr><td colspan="9" class="text-center p-4 text-gray-400">${data.error || 'No LXC or QEMU guests found.'}</td></tr>`;
+                        tbody.innerHTML = `<tr><td colspan="9" class="text-center p-4 text-gray-400">${escapeHTML(data.error || 'No LXC or QEMU guests found.')}</td></tr>`;
                     } else {
                         tbody.innerHTML = data.guests.map(g => `
                             <tr class="hover:bg-gray-700/40">
-                                <td class="border border-gray-700 p-2 font-mono font-bold">${g.vmid}</td>
-                                <td class="border border-gray-700 p-2 uppercase font-mono ${g.type === 'lxc' ? 'text-teal-400' : 'text-purple-400'}">${g.type}</td>
-                                <td class="border border-gray-700 p-2 font-semibold">${g.name}</td>
-                                <td class="border border-gray-700 p-2 font-mono">${g.node}</td>
+                                <td class="border border-gray-700 p-2 font-mono font-bold">${escapeHTML(g.vmid)}</td>
+                                <td class="border border-gray-700 p-2 uppercase font-mono ${g.type === 'lxc' ? 'text-teal-400' : 'text-purple-400'}">${escapeHTML(g.type)}</td>
+                                <td class="border border-gray-700 p-2 font-semibold">${escapeHTML(g.name)}</td>
+                                <td class="border border-gray-700 p-2 font-mono">${escapeHTML(g.node)}</td>
                                 <td class="border border-gray-700 p-2">
-                                    <span class="px-2 py-0.5 rounded text-xs font-semibold ${g.status === 'running' ? 'bg-green-900/60 text-green-300' : 'bg-gray-700 text-gray-300'}">${g.status}</span>
+                                    <span class="px-2 py-0.5 rounded text-xs font-semibold ${g.status === 'running' ? 'bg-green-900/60 text-green-300' : 'bg-gray-700 text-gray-300'}">${escapeHTML(g.status)}</span>
                                 </td>
-                                <td class="border border-gray-700 p-2 font-mono">${g.cpu_percent}% (${g.max_cpu}c)</td>
-                                <td class="border border-gray-700 p-2 font-mono">${g.mem_used_mb} / ${g.mem_max_mb} MB (${g.mem_percent}%)</td>
-                                <td class="border border-gray-700 p-2 font-mono">${g.disk_used_gb} / ${g.disk_max_gb} GB</td>
+                                <td class="border border-gray-700 p-2 font-mono">${escapeHTML(g.cpu_percent)}% (${escapeHTML(g.max_cpu)}c)</td>
+                                <td class="border border-gray-700 p-2 font-mono">${escapeHTML(g.mem_used_mb)} / ${escapeHTML(g.mem_max_mb)} MB (${escapeHTML(g.mem_percent)}%)</td>
+                                <td class="border border-gray-700 p-2 font-mono">${escapeHTML(g.disk_used_gb)} / ${escapeHTML(g.disk_max_gb)} GB</td>
                                 <td class="border border-gray-700 p-2 space-x-1 whitespace-nowrap">
-                                    <button onclick="pveGuestAction('${g.node}', '${g.type}', ${g.vmid}, 'start')" class="bg-green-700 hover:bg-green-600 text-white px-2 py-1 rounded">Start</button>
-                                    <button onclick="pveGuestAction('${g.node}', '${g.type}', ${g.vmid}, 'stop')" class="bg-red-700 hover:bg-red-600 text-white px-2 py-1 rounded">Stop</button>
-                                    <button onclick="pveGuestAction('${g.node}', '${g.type}', ${g.vmid}, 'reboot')" class="bg-amber-700 hover:bg-amber-600 text-white px-2 py-1 rounded">Reboot</button>
-                                    <button onclick="pveGuestAction('${g.node}', '${g.type}', ${g.vmid}, 'snapshot')" class="bg-blue-700 hover:bg-blue-600 text-white px-2 py-1 rounded">Snapshot</button>
+                                    <button type="button" data-pve-node="${escapeHTML(g.node)}" data-pve-type="${escapeHTML(g.type)}" data-pve-vmid="${escapeHTML(g.vmid)}" data-pve-action="start" class="bg-green-700 hover:bg-green-600 text-white px-2 py-1 rounded">Start</button>
+                                    <button type="button" data-pve-node="${escapeHTML(g.node)}" data-pve-type="${escapeHTML(g.type)}" data-pve-vmid="${escapeHTML(g.vmid)}" data-pve-action="stop" class="bg-red-700 hover:bg-red-600 text-white px-2 py-1 rounded">Stop</button>
+                                    <button type="button" data-pve-node="${escapeHTML(g.node)}" data-pve-type="${escapeHTML(g.type)}" data-pve-vmid="${escapeHTML(g.vmid)}" data-pve-action="reboot" class="bg-amber-700 hover:bg-amber-600 text-white px-2 py-1 rounded">Reboot</button>
+                                    <button type="button" data-pve-node="${escapeHTML(g.node)}" data-pve-type="${escapeHTML(g.type)}" data-pve-vmid="${escapeHTML(g.vmid)}" data-pve-action="snapshot" class="bg-blue-700 hover:bg-blue-600 text-white px-2 py-1 rounded">Snapshot</button>
                                 </td>
                             </tr>
                         `).join('');
@@ -1302,7 +1336,7 @@
             const insecure_tls = Boolean(document.getElementById('pve-insecure-tls')?.checked);
             await apiFetch('/api/v1/pve/config', {
                 method: 'POST',
-                body: JSON.stringify({ name: 'Home PVE 16GB', api_url, api_token, insecure_tls })
+                body: JSON.stringify({ name: 'Proxmox VE Host', api_url, api_token, insecure_tls })
             });
             fetchPVEOverview();
         });
@@ -1430,6 +1464,39 @@
                 }
             } finally {
                 if (btn) btn.textContent = '⚡ Probe All Links & Expiry';
+            }
+        });
+
+        // Delegated click handlers (avoid inline onclick attribute injection)
+        nodesContainer?.addEventListener('click', (e) => {
+            const target = e.target.closest('[data-node-action]');
+            if (!target) return;
+            const action = target.dataset.nodeAction;
+            const nodeId = target.dataset.nodeId;
+            if (!nodeId) return;
+            if (action === 'copy-id') {
+                navigator.clipboard?.writeText(nodeId);
+            } else if (action === 'open-terminal') {
+                openTerminal(nodeId);
+            } else if (action === 'edit-tags') {
+                const node = cachedNodes.find(n => n.id === nodeId);
+                editNodeTags(nodeId, node ? (node.tags || []) : []);
+            }
+        });
+
+        document.getElementById('free-resources-table')?.addEventListener('click', (e) => {
+            const btn = e.target.closest('[data-sync-resource-id]');
+            if (!btn) return;
+            const resourceId = btn.dataset.syncResourceId;
+            if (resourceId) syncSingleResourceToNotion(resourceId);
+        });
+
+        document.getElementById('pve-guests-table')?.addEventListener('click', (e) => {
+            const btn = e.target.closest('[data-pve-action]');
+            if (!btn) return;
+            const { pveNode, pveType, pveVmid, pveAction } = btn.dataset;
+            if (pveNode && pveType && pveVmid && pveAction) {
+                pveGuestAction(pveNode, pveType, Number(pveVmid), pveAction);
             }
         });
 
