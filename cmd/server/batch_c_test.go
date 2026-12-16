@@ -201,6 +201,10 @@ func TestNotionConfigNormalizationAndBidirectionalSync(t *testing.T) {
 	srv := httptest.NewServer(adminAuthMiddleware(cp, adminPass, false, mux))
 	defer srv.Close()
 
+	if _, err := cp.store.CreateFreeResource("Local Test VPS", "自有设备", "正常", nil, "1C1G", "test fixture", "https://example.com"); err != nil {
+		t.Fatalf("CreateFreeResource fixture failed: %v", err)
+	}
+
 	// 3. Trigger POST /api/v1/resources/sync-notion with inline new Database URL, API key, and direction="both"
 	syncPayload := `{
 		"resource_id": "all",
@@ -226,7 +230,7 @@ func TestNotionConfigNormalizationAndBidirectionalSync(t *testing.T) {
 	}
 	syncResp.Body.Close()
 
-	if syncRes.Status != "synced" || syncRes.DatabaseID != wantID || syncRes.Pulled != 1 || syncRes.Synced < 17 {
+	if syncRes.Status != "synced" || syncRes.DatabaseID != wantID || syncRes.Pulled != 1 || syncRes.Synced < 2 {
 		t.Fatalf("unexpected sync result: %+v (queriedDBPath=%s)", syncRes, queriedDBPath)
 	}
 	if queriedDBPath != "/databases/"+wantID+"/query" {

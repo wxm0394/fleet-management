@@ -37,6 +37,7 @@ func setupTestControlPlane(t *testing.T) (*ControlPlane, *httptest.Server, strin
 	mux.HandleFunc("GET /api/v1/agent/tunnel", cp.handleTunnel)
 	mux.HandleFunc("GET /api/v1/nodes", cp.handleListNodes)
 	mux.HandleFunc("GET /api/v1/nodes/{id}/metrics", cp.handleNodeMetrics)
+	mux.HandleFunc("POST /api/v1/nodes/{id}/pty-ticket", cp.handleCreatePTYTicket)
 	mux.HandleFunc("GET /api/v1/nodes/{id}/pty", cp.handleNodePTY)
 	mux.HandleFunc("PUT /api/v1/nodes/{id}/tags", cp.handleNodeTags)
 	mux.HandleFunc("/api/v1/routes", cp.handleProxyRoutes)
@@ -51,24 +52,63 @@ func setupTestControlPlane(t *testing.T) (*ControlPlane, *httptest.Server, strin
 func TestWebSSHQueryTokenAuth(t *testing.T) {
 	_, srv, adminPass := setupTestControlPlane(t)
 
-	// 1. Without admin_key or header -> 401 Unauthorized
+	// 1. Without ticket or header -> 401 Unauthorized (and no WWW-Authenticate: Basic header)
 	res1, err := http.Get(srv.URL + "/api/v1/nodes/non-existent/pty")
 	if err != nil {
 		t.Fatalf("GET failed: %v", err)
 	}
 	res1.Body.Close()
 	if res1.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 without admin_key, got %d", res1.StatusCode)
+		t.Fatalf("expected 401 without ticket, got %d", res1.StatusCode)
+	}
+	if res1.Header.Get("WWW-Authenticate") != "" {
+		t.Fatalf("expected no WWW-Authenticate header, got %q", res1.Header.Get("WWW-Authenticate"))
 	}
 
-	// 2. With ?admin_key= on /pty -> passes auth middleware (returns 503 node offline instead of 401)
-	res2, err := http.Get(srv.URL + "/api/v1/nodes/non-existent/pty?admin_key=" + adminPass)
+	// 2. Legacy ?admin_key= on /pty must be rejected (401)
+	resLegacy, err := http.Get(srv.URL + "/api/v1/nodes/non-existent/pty?admin_key=" + adminPass)
 	if err != nil {
-		t.Fatalf("GET with admin_key failed: %v", err)
+		t.Fatalf("GET with legacy admin_key failed: %v", err)
+	}
+	resLegacy.Body.Close()
+	if resLegacy.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for legacy ?admin_key= on /pty, got %d", resLegacy.StatusCode)
+	}
+
+	// 3. Issue a one-time PTY ticket bound to "non-existent"
+	ticketReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/nodes/non-existent/pty-ticket", nil)
+	ticketReq.Header.Set("X-Admin-Key", adminPass)
+	ticketResp, err := http.DefaultClient.Do(ticketReq)
+	if err != nil || ticketResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST pty-ticket failed: err=%v status=%d", err, ticketResp.StatusCode)
+	}
+	var td struct {
+		Ticket string `json:"ticket"`
+	}
+	_ = json.NewDecoder(ticketResp.Body).Decode(&td)
+	ticketResp.Body.Close()
+	if td.Ticket == "" {
+		t.Fatalf("expected non-empty pty ticket")
+	}
+
+	// 4. First use of ?ticket= passes auth (returns 503 node offline)
+	res2, err := http.Get(srv.URL + "/api/v1/nodes/non-existent/pty?ticket=" + td.Ticket)
+	if err != nil {
+		t.Fatalf("GET with ticket failed: %v", err)
 	}
 	res2.Body.Close()
 	if res2.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 (passed auth, node offline), got %d", res2.StatusCode)
+	}
+
+	// 5. Reusing the same one-time ticket must fail (401)
+	res3, err := http.Get(srv.URL + "/api/v1/nodes/non-existent/pty?ticket=" + td.Ticket)
+	if err != nil {
+		t.Fatalf("GET with reused ticket failed: %v", err)
+	}
+	res3.Body.Close()
+	if res3.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on reused one-time ticket, got %d", res3.StatusCode)
 	}
 }
 
