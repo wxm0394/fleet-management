@@ -89,8 +89,8 @@ go run ./cmd/agent -server http://localhost:8080 -bootstrap <your-token>
 - **反向代理与真实 IP 信任配置 (`-trust-proxy-headers` / `FLEET_TRUST_PROXY_HEADERS`)**：
   当控制面部署在 Caddy/Nginx 等反向代理之后时，由于所有请求的直连 `RemoteAddr` 均为 `127.0.0.1`，直接基于 `RemoteAddr` 进行 IP 封禁会导致单个攻击者的失败尝试误封整个本地反向代理，影响正常管理员访问。
   - 启动控制面时添加 `-trust-proxy-headers` 命令行标志或设置环境变量 `FLEET_TRUST_PROXY_HEADERS=true`（默认值为 `false`）。
-  - 开启后，控制面将优先解析 `X-Forwarded-For`（最左侧首个有效 IP）及 `X-Real-IP` 请求头作为客户端真实 IP，并对 IP 格式合法性进行严格校验。
-  - **⚠️ 极高安全风险警告**：仅在控制面服务**严格绑定在 `127.0.0.1`** 且仅允许本地反向代理接入时方可启用该参数！若控制面公网端口直接暴露并开启了该参数，攻击者可通过伪造 `X-Forwarded-For` / `X-Real-IP` 请求头轻松绕过 IP 锁定防护。
+  - 开启后，控制面将优先解析 `X-Real-IP`，否则取 `X-Forwarded-For` 中**最右侧**有效 IP（由可信反代追加的跳点），并对 IP 格式合法性进行严格校验。
+  - **⚠️ 极高安全风险警告**：仅在控制面服务**严格绑定在 `127.0.0.1`** 且仅允许本地反向代理接入时方可启用该参数！同时反向代理**必须显式覆写 `X-Real-IP`**（如 Caddy 的 `header_up X-Real-IP {remote_host}` 或 Nginx 的 `proxy_set_header X-Real-IP $remote_addr;`）；Caddy 默认会原样透传客户端伪造的 `X-Real-IP`，若漏写该行将导致防暴力破解锁定可被绕过。
 
 #### 反向代理配置示例
 
@@ -128,11 +128,11 @@ server {
 }
 ```
 
-### 3. DNS Provider 凭据 AES-256-GCM 加密
-数据库中的 DNS Provider 敏感凭据 (JSON) 使用 AES-256-GCM 算法进行存储加密。
-- 主密钥通过环境变量 `FLEET_ENCRYPTION_KEY` 提供（支持 64 位 Hex 字符、Base64 字符串或 32 字节原始密钥）。
-- 若未显式配置 `FLEET_ENCRYPTION_KEY`，控制面在启动时会自动生成随机 32 字节密钥并显示警告输出，请务必妥善保存该密钥以便重启后解密历史记录。
-- 系统具备平滑兼容能力，解密时若遇到历史未加密的明文记录会自动无缝兼容回退。
+### 3. 凭据与证书私钥 AES-256-GCM 静态加密
+数据库中的 DNS Provider 凭据、证书私钥 (`key_pem`)、PVE API Token 与 Notion API Key 均使用 AES-256-GCM 算法加密存储（版本前缀 `enc:v1:`）。
+- 主密钥通过环境变量 `FLEET_ENCRYPTION_KEY` 提供（支持 64 位 Hex 字符、Base64 字符串或 32 字节原始密钥）；也可设置 `FLEET_REQUIRE_ENCRYPTION_KEY=true` 强制启动校验。
+- 若未显式配置 `FLEET_ENCRYPTION_KEY`，控制面会自动在数据库同目录生成并持久化 `.fleet_encryption_key`（权限 `0600`），避免重启后密钥丢失。
+- **⚠️ 备份与迁移提示**：`GET /api/v1/backup` 热备份**仅导出 SQLite 数据库文件，不包含加密密钥**。跨机恢复或容器重建时，请务必同步备份并恢复 `FLEET_ENCRYPTION_KEY`（或 `.fleet_encryption_key`），否则数据库中的加密凭据与证书私钥将无法解密。
 
 ---
 

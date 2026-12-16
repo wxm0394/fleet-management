@@ -683,9 +683,6 @@ func (cp *ControlPlane) resolveNotionConfig() (string, string, bool) {
 			apiKey = strings.TrimSpace(rec.APIKey)
 		}
 	}
-	if dbID == "" {
-		dbID = "41918af3-0b67-8152-86a8-000b7b516d50"
-	}
 	return dbID, apiKey, apiKey != "" && dbID != ""
 }
 
@@ -1771,20 +1768,37 @@ func (cp *ControlPlane) handleCreateStack(w http.ResponseWriter, r *http.Request
 
 func (cp *ControlPlane) handleNodeKeepalive(w http.ResponseWriter, r *http.Request) {
 	nodeID := r.PathValue("id")
-	val, ok := cp.sessions.Load(nodeID)
-	if !ok {
-		http.Error(w, "node offline", 503)
+	var req protocol.KeepaliveConfigRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, "invalid keepalive payload: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	session := val.(*yamux.Session)
-	targetURL, _ := url.Parse("http://agent/rpc/keepalive/config")
-	proxy := httputil.NewSingleHostReverseProxy(targetURL)
-	proxy.Transport = &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return session.Open()
-		},
+	if req.Enabled && req.TargetCPUPercent <= 0 {
+		req.TargetCPUPercent = 20
 	}
-	proxy.ServeHTTP(w, r)
+
+	client, err := cp.newAgentClient(nodeID)
+	if err != nil {
+		http.Error(w, "node offline", http.StatusServiceUnavailable)
+		return
+	}
+
+	payload, err := json.Marshal(req)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	resp, err := client.Post("http://agent/rpc/keepalive/config", "application/json", bytes.NewReader(payload))
+	if err != nil {
+		http.Error(w, "failed to reach agent: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, io.LimitReader(resp.Body, 1<<20))
 }
 
 func startCertRenewalInspector(cp *ControlPlane) {
