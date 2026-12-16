@@ -341,3 +341,136 @@ func TestP0FrontendXSSAndTicketMarkers(t *testing.T) {
 		}
 	}
 }
+
+func TestP0KeepaliveStripsCredentialsAndFixesPath(t *testing.T) {
+	cp, srv, adminPass := setupTestControlPlane(t)
+
+	// Register handleNodeKeepalive on a dedicated server with auth middleware
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/agent/register", cp.handleRegister)
+	mux.HandleFunc("GET /api/v1/agent/tunnel", cp.handleTunnel)
+	mux.HandleFunc("POST /api/v1/nodes/{id}/keepalive", cp.handleNodeKeepalive)
+	kaSrv := httptest.NewServer(adminAuthMiddleware(cp, adminPass, false, mux))
+	defer kaSrv.Close()
+	_ = srv
+
+	bootToken, err := cp.store.CreateBootstrapToken(time.Hour)
+	if err != nil {
+		t.Fatalf("CreateBootstrapToken: %v", err)
+	}
+	regResp, err := http.Post(kaSrv.URL+"/api/v1/agent/register", "application/json",
+		strings.NewReader(`{"bootstrap_token":"`+bootToken+`","hostname":"ka-test","os":"linux","arch":"amd64"}`))
+	if err != nil || regResp.StatusCode != 200 {
+		t.Fatalf("register failed: err=%v", err)
+	}
+	var reg struct {
+		NodeID     string `json:"node_id"`
+		NodeSecret string `json:"node_secret"`
+	}
+	_ = json.NewDecoder(regResp.Body).Decode(&reg)
+	regResp.Body.Close()
+
+	var seenPath, seenAdminKey, seenAuth string
+	var seenEnabled bool
+	var seenTargetCPU float64
+	agentMux := http.NewServeMux()
+	agentMux.HandleFunc("POST /rpc/keepalive/config", func(w http.ResponseWriter, r *http.Request) {
+		seenPath = r.URL.Path
+		seenAdminKey = r.Header.Get("X-Admin-Key")
+		seenAuth = r.Header.Get("Authorization")
+		var body struct {
+			Enabled          bool    `json:"enabled"`
+			TargetCPUPercent float64 `json:"target_cpu_percent"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		seenEnabled = body.Enabled
+		seenTargetCPU = body.TargetCPUPercent
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"success":true,"message":"ok"}`))
+	})
+
+	wsURL := strings.Replace(kaSrv.URL, "http://", "ws://", 1) + "/api/v1/agent/tunnel"
+	ws, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{
+		"X-Node-ID":     []string{reg.NodeID},
+		"X-Node-Secret": []string{reg.NodeSecret},
+	})
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	sess, err := yamux.Server(tunnel.NewWSConn(ws), yamux.DefaultConfig())
+	if err != nil {
+		t.Fatalf("yamux server: %v", err)
+	}
+	defer sess.Close()
+	go func() { _ = http.Serve(sess, agentMux) }()
+	time.Sleep(100 * time.Millisecond)
+
+	// Send keepalive request with admin header and omitted target_cpu_percent
+	req, _ := http.NewRequest(http.MethodPost, kaSrv.URL+"/api/v1/nodes/"+reg.NodeID+"/keepalive", strings.NewReader(`{"enabled":true}`))
+	req.Header.Set("X-Admin-Key", adminPass)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("keepalive POST failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from keepalive, got %d", resp.StatusCode)
+	}
+	if seenPath != "/rpc/keepalive/config" {
+		t.Fatalf("expected exact path /rpc/keepalive/config, got %q", seenPath)
+	}
+	if seenAdminKey != "" || seenAuth != "" {
+		t.Fatalf("admin credentials leaked to agent on keepalive: X-Admin-Key=%q Authorization=%q", seenAdminKey, seenAuth)
+	}
+	if !seenEnabled || seenTargetCPU <= 0 {
+		t.Fatalf("expected enabled=true and positive default target_cpu_percent, got enabled=%v cpu=%v", seenEnabled, seenTargetCPU)
+	}
+}
+
+func TestP0ListResilientToUndecryptableRecords(t *testing.T) {
+	store.ResetEncryptionKeyForTest()
+	t.Cleanup(store.ResetEncryptionKeyForTest)
+
+	dbPath := filepath.Join(t.TempDir(), "resilient_test.db")
+	t.Setenv("FLEET_ENCRYPTION_KEY", "1111111111111111111111111111111111111111111111111111111111111111")
+	db, err := store.NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+
+	// Create 1 record under key #1
+	if _, err := db.CreateDNSProvider("old-key-prov", "cloudflare", `{"token":"old"}`); err != nil {
+		t.Fatalf("CreateDNSProvider old: %v", err)
+	}
+	certPEM1, keyPEM1 := generateSelfSignedCertPEM(t, "old.example.com")
+	if _, err := db.CreateCertificate("old.example.com", "prov-1", "production", certPEM1, keyPEM1); err != nil {
+		t.Fatalf("CreateCertificate old: %v", err)
+	}
+
+	// Switch to key #2 and add healthy records
+	store.ResetEncryptionKeyForTest()
+	t.Setenv("FLEET_ENCRYPTION_KEY", "2222222222222222222222222222222222222222222222222222222222222222")
+	if _, err := db.CreateDNSProvider("new-key-prov", "cloudflare", `{"token":"new"}`); err != nil {
+		t.Fatalf("CreateDNSProvider new: %v", err)
+	}
+	certPEM2, keyPEM2 := generateSelfSignedCertPEM(t, "new.example.com")
+	if _, err := db.CreateCertificate("new.example.com", "prov-2", "production", certPEM2, keyPEM2); err != nil {
+		t.Fatalf("CreateCertificate new: %v", err)
+	}
+
+	// ListDNSProviders & ListCertificates must succeed instead of 500
+	provs, err := db.ListDNSProviders()
+	if err != nil || len(provs) != 2 {
+		t.Fatalf("expected ListDNSProviders to tolerate undecryptable row and return 2, got err=%v len=%d", err, len(provs))
+	}
+	certs, err := db.ListCertificates()
+	if err != nil || len(certs) != 2 {
+		t.Fatalf("expected ListCertificates to tolerate undecryptable row and return 2, got err=%v len=%d", err, len(certs))
+	}
+
+	// ListExpiringCertificates must skip the broken row and still return the healthy expiring cert
+	expiring, err := db.ListExpiringCertificates(48 * time.Hour)
+	if err != nil || len(expiring) != 1 || expiring[0].Domain != "new.example.com" {
+		t.Fatalf("expected ListExpiringCertificates to skip broken row and return new.example.com, got err=%v list=%+v", err, expiring)
+	}
+}

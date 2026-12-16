@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
@@ -495,9 +496,11 @@ func (s *Store) ListDNSProviders() ([]DNSProviderRecord, error) {
 		}
 		decryptedCreds, err := DecryptCredentials(r.CredentialsJSON)
 		if err != nil {
-			return nil, fmt.Errorf("decrypt DNS provider %s credentials: %w", r.ID, err)
+			log.Printf("[ERROR] Failed to decrypt DNS provider %s credentials (check FLEET_ENCRYPTION_KEY): %v", r.ID, err)
+			r.CredentialsJSON = ""
+		} else {
+			r.CredentialsJSON = decryptedCreds
 		}
-		r.CredentialsJSON = decryptedCreds
 		list = append(list, r)
 	}
 	return list, nil
@@ -586,9 +589,11 @@ func (s *Store) ListCertificates() ([]CertificateRecord, error) {
 		}
 		decKey, err := DecryptCredentials(r.KeyPEM)
 		if err != nil {
-			return nil, fmt.Errorf("decrypt certificate %s key: %w", r.ID, err)
+			log.Printf("[ERROR] Failed to decrypt certificate %s key (check FLEET_ENCRYPTION_KEY): %v", r.ID, err)
+			r.KeyPEM = ""
+		} else {
+			r.KeyPEM = decKey
 		}
-		r.KeyPEM = decKey
 		list = append(list, r)
 	}
 	return list, nil
@@ -613,7 +618,8 @@ func (s *Store) ListExpiringCertificates(threshold time.Duration) ([]Certificate
 		}
 		decKey, err := DecryptCredentials(r.KeyPEM)
 		if err != nil {
-			return nil, fmt.Errorf("decrypt certificate %s key: %w", r.ID, err)
+			log.Printf("[ERROR] Skipping undecryptable expiring certificate %s (%s): %v", r.ID, r.Domain, err)
+			continue
 		}
 		r.KeyPEM = decKey
 		list = append(list, r)

@@ -1157,10 +1157,10 @@
         }
 
         // Keepalive config
-        function toggleKeepalive(nodeId, enabled) {
-            apiFetch(`/api/v1/nodes/${nodeId}/keepalive`, {
+        function toggleKeepalive(nodeId, enabled, targetCpuPercent = 20) {
+            apiFetch(`/api/v1/nodes/${encodeURIComponent(nodeId)}/keepalive`, {
                 method: 'POST',
-                body: JSON.stringify({ enabled })
+                body: JSON.stringify({ enabled, target_cpu_percent: targetCpuPercent })
             });
         }
 
