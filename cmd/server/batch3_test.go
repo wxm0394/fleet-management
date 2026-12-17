@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -229,7 +230,7 @@ func TestBatch3KeepalivePersistenceAndReconnectReplay(t *testing.T) {
 	_ = json.NewDecoder(listResp.Body).Decode(&nodes)
 	listResp.Body.Close()
 	if len(nodes) != 1 || !nodes[0].KeepaliveEnabled || nodes[0].KeepaliveCPUPercent != 95 {
-		t.Fatalf("expected persisted keepalive (true, 35) in GET /api/v1/nodes, got %+v", nodes)
+		t.Fatalf("expected persisted keepalive (true, 95) in GET /api/v1/nodes, got %+v", nodes)
 	}
 
 	// Simulate Agent restart/reconnect and verify ControlPlane replays Keepalive automatically
@@ -310,5 +311,61 @@ func TestBatch3CaddySyncFailureBackoff(t *testing.T) {
 	after := syncCalls.Load()
 	if after != before {
 		t.Fatalf("expected failed Caddy sync to back off for 5m, calls grew from %d to %d", before, after)
+	}
+}
+
+func TestBatch4AtomicRunningJobIndexAndInstallScriptChecksum(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "batch4.db")
+	st, err := store.NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore failed: %v", err)
+	}
+
+	// 1. Partial unique index must reject two concurrent 'running' jobs for the same stack name
+	s1, _ := st.CreateComposeStack("app-a", "all", "services: {}")
+	s2, _ := st.CreateComposeStack("app-a", "all", "services: {}")
+	j1, err := st.CreateComposeDeployJob(s1, "app-a", "all", 1)
+	if err != nil {
+		t.Fatalf("first CreateComposeDeployJob failed: %v", err)
+	}
+	if _, err := st.CreateComposeDeployJob(s2, "app-a", "all", 1); err == nil {
+		t.Fatal("expected partial unique index to reject second concurrent running job for app-a")
+	}
+	// Once finished, a new job for the same stack name must be allowed
+	if err := st.UpdateComposeDeployJob(j1, "deployed", 1, []string{"n1"}, nil); err != nil {
+		t.Fatalf("UpdateComposeDeployJob failed: %v", err)
+	}
+	if _, err := st.CreateComposeDeployJob(s2, "app-a", "all", 1); err != nil {
+		t.Fatalf("expected new job after prior finished, got error: %v", err)
+	}
+
+	// 2. Keepalive disable preserves previously stored target CPU
+	tok, _ := st.CreateBootstrapToken(time.Hour)
+	nodeID, _, err := st.ExchangeBootstrapToken(tok, "ka-node", "linux", "amd64", "10.0.0.9")
+	if err != nil {
+		t.Fatalf("register failed: %v", err)
+	}
+	_ = st.UpdateNodeKeepalive(nodeID, true, 42)
+	_ = st.UpdateNodeKeepalive(nodeID, false, 0)
+	enabled, cpuPct, err := st.GetNodeKeepalive(nodeID)
+	if err != nil || enabled || cpuPct != 42 {
+		t.Fatalf("expected disabled keepalive to preserve cpu=42, got enabled=%v cpu=%d err=%v", enabled, cpuPct, err)
+	}
+
+	// 3. install.sh embeds SHA-256 of served agent binary
+	binPath := filepath.Join(t.TempDir(), "fleet-agent-linux-amd64")
+	if err := os.WriteFile(binPath, []byte("mock-agent-binary-bytes"), 0755); err != nil {
+		t.Fatalf("write mock binary failed: %v", err)
+	}
+	cp := &ControlPlane{store: st, agentAMD64Path: binPath}
+	rec := httptest.NewRecorder()
+	cp.handleInstallScript(rec, httptest.NewRequest(http.MethodGet, "/install.sh?token=boot_test", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /install.sh failed: %d", rec.Code)
+	}
+	expectedHash := fileSHA256Hex(binPath)
+	body := rec.Body.String()
+	if expectedHash == "" || !strings.Contains(body, expectedHash) || !strings.Contains(body, "sha256sum") {
+		t.Fatalf("expected install.sh to embed SHA-256 %s and verification logic", expectedHash)
 	}
 }
