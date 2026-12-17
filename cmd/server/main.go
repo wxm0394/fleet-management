@@ -85,6 +85,7 @@ type ControlPlane struct {
 	metricsCache     sync.Map // key: nodeID (string), value: protocol.NodeMetrics
 	lastHistoryWrite sync.Map // key: nodeID (string), value: int64 (unix timestamp)
 	lastOnlineState  sync.Map // key: nodeID (string), value: bool
+	lastCaddySync    sync.Map // key: nodeID (string), value: int64 (unix timestamp)
 	authAttempts     sync.Map // key: client IP (string), value: *authAttempt
 	ptyTickets       sync.Map // key: ticket (string), value: ptyTicket
 	notionAPIKey     string
@@ -1393,6 +1394,7 @@ func (cp *ControlPlane) syncCaddyToNode(nodeID string) error {
 	var syncRes protocol.CaddySyncResponse
 	_ = json.NewDecoder(resp.Body).Decode(&syncRes)
 	if syncRes.Success {
+		cp.lastCaddySync.Store(nodeID, time.Now().Unix())
 		_ = cp.store.UpdateProxyRouteSyncStatusByNode(nodeID, "synced")
 	} else {
 		_ = cp.store.UpdateProxyRouteSyncStatusByNode(nodeID, "degraded")
@@ -1987,6 +1989,13 @@ func (cp *ControlPlane) handleFailoverCheck() {
 		log.Printf("[!] Failover check error: %v", err)
 		return
 	}
+	nodesWithRoutes := make(map[string]bool)
+	if allRoutes, err := cp.store.ListProxyRoutes(); err == nil {
+		for _, r := range allRoutes {
+			nodesWithRoutes[r.NodeID] = true
+		}
+	}
+	now := time.Now().Unix()
 	for _, node := range nodes {
 		online := false
 		if s, ok := cp.sessions.Load(node.ID); ok && !s.(*yamux.Session).IsClosed() {
@@ -2003,10 +2012,20 @@ func (cp *ControlPlane) handleFailoverCheck() {
 			continue
 		}
 
-		// Node is online: if it just recovered, re-sync Caddy routes
+		// Node is online: if it just recovered, re-sync Caddy routes immediately
 		if hadPrev && !prevVal.(bool) {
 			log.Printf("[+] Node %s (%s) recovered online, re-syncing Caddy routes", node.ID, node.Hostname)
 			_ = cp.syncCaddyToNode(node.ID)
+			continue
+		}
+
+		// Periodic Caddy reconciliation (every 5m) so routes survive manual `caddy reload` on the host
+		if nodesWithRoutes[node.ID] {
+			lastSync, _ := cp.lastCaddySync.Load(node.ID)
+			lastTS, _ := lastSync.(int64)
+			if now-lastTS >= 300 {
+				_ = cp.syncCaddyToNode(node.ID)
+			}
 		}
 	}
 }
