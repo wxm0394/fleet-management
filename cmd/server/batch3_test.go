@@ -358,14 +358,31 @@ func TestBatch4AtomicRunningJobIndexAndInstallScriptChecksum(t *testing.T) {
 		t.Fatalf("write mock binary failed: %v", err)
 	}
 	cp := &ControlPlane{store: st, agentAMD64Path: binPath}
+
+	// Reject malformed/injectable token with 400
+	badRec := httptest.NewRecorder()
+	cp.handleInstallScript(badRec, httptest.NewRequest(http.MethodGet, "/install.sh?token=boot_test%3Bid", nil))
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid token format, got %d", badRec.Code)
+	}
+
+	// Fail closed (500) when no agent binary is readable on server
+	cpMissing := &ControlPlane{store: st, agentAMD64Path: "/nonexistent/agent-amd64"}
+	missRec := httptest.NewRecorder()
+	cpMissing.handleInstallScript(missRec, httptest.NewRequest(http.MethodGet, "/install.sh?token=boot_0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b", nil))
+	if missRec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when agent binaries unavailable, got %d", missRec.Code)
+	}
+
+	// Valid boot_<UUID> token returns verified install.sh using mktemp and systemctl restart
 	rec := httptest.NewRecorder()
-	cp.handleInstallScript(rec, httptest.NewRequest(http.MethodGet, "/install.sh?token=boot_test", nil))
+	cp.handleInstallScript(rec, httptest.NewRequest(http.MethodGet, "/install.sh?token=boot_0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b", nil))
 	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /install.sh failed: %d", rec.Code)
+		t.Fatalf("GET /install.sh failed: %d (%s)", rec.Code, rec.Body.String())
 	}
 	expectedHash := fileSHA256Hex(binPath)
 	body := rec.Body.String()
-	if expectedHash == "" || !strings.Contains(body, expectedHash) || !strings.Contains(body, "sha256sum") {
-		t.Fatalf("expected install.sh to embed SHA-256 %s and verification logic", expectedHash)
+	if expectedHash == "" || !strings.Contains(body, expectedHash) || !strings.Contains(body, "mktemp") || !strings.Contains(body, "systemctl restart fleet-agent") {
+		t.Fatalf("expected install.sh to embed SHA-256 %s, mktemp, and systemctl restart", expectedHash)
 	}
 }

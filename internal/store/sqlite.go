@@ -245,7 +245,6 @@ func NewSQLiteStore(dbPath string) (*Store, error) {
 		updated_at INTEGER NOT NULL
 	) WITHOUT ROWID;
 
-	CREATE UNIQUE INDEX IF NOT EXISTS idx_compose_deploy_jobs_running_name ON compose_deploy_jobs(name) WHERE status = 'running';
 	CREATE INDEX IF NOT EXISTS idx_compose_deploy_jobs_stack_created ON compose_deploy_jobs(stack_id, created_at DESC);
 
 	CREATE TABLE IF NOT EXISTS free_resources (
@@ -299,6 +298,10 @@ func NewSQLiteStore(dbPath string) (*Store, error) {
 	_, _ = db.Exec(`ALTER TABLE nodes ADD COLUMN keepalive_cpu_percent INTEGER DEFAULT 20`)
 	_, _ = db.Exec(`UPDATE compose_deploy_jobs SET status = 'failed', errors_json = '["interrupted by control plane restart"]', updated_at = ? WHERE status = 'running'`, time.Now().Unix())
 	_, _ = db.Exec(`UPDATE compose_stacks SET status = 'failed', updated_at = ? WHERE status = 'deploying'`, time.Now().Unix())
+	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_compose_deploy_jobs_running_name ON compose_deploy_jobs(name) WHERE status = 'running'`); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	ConfigureEncryptionKeyPath(dbPath)
 	if err := InitEncryptionKey(); err != nil {
 		_ = db.Close()
@@ -310,6 +313,10 @@ func NewSQLiteStore(dbPath string) (*Store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+func (s *Store) Close() error {
+	return s.db.Close()
 }
 
 // FreeResource CRUD
