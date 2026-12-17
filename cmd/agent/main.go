@@ -77,6 +77,11 @@ func main() {
 	mux.HandleFunc("POST /rpc/caddy/sync", handleCaddySync)
 	mux.HandleFunc("POST /rpc/compose/deploy", handleComposeDeploy)
 	mux.HandleFunc("POST /rpc/keepalive/config", handleKeepaliveConfig)
+	mux.HandleFunc("GET /rpc/telemetry", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(collectDeepTelemetry(id.NodeID))
+	})
+	mux.HandleFunc("GET /rpc/service-logs", handleServiceLogs)
 
 	wsURL := strings.Replace(*srv, "http://", "ws://", 1)
 	wsURL = strings.Replace(wsURL, "https://", "wss://", 1)
@@ -221,6 +226,11 @@ func collectMetrics(nodeID string) protocol.NodeMetrics {
 		mUsed = vm.Used / 1024 / 1024
 		mTotal = vm.Total / 1024 / 1024
 		mPct = vm.UsedPercent
+	}
+	if _, cgUsedMB, cgLimitMB := readCgroupV2Limits(); cgLimitMB > 0 && (mTotal == 0 || cgLimitMB < mTotal) {
+		mUsed = cgUsedMB
+		mTotal = cgLimitMB
+		mPct = float64(cgUsedMB) / float64(cgLimitMB) * 100.0
 	}
 	if du != nil {
 		dUsed = du.Used / 1024 / 1024 / 1024

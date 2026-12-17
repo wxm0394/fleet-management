@@ -91,3 +91,66 @@ type KeepaliveConfigResponse struct {
 	Success bool   `json:"success"`
 	Message string `json:"message,omitempty"`
 }
+
+type ContainerStat struct {
+	ID         string  `json:"id"`
+	Name       string  `json:"name"`
+	Image      string  `json:"image"`
+	State      string  `json:"state"`
+	Status     string  `json:"status"`
+	CPUPercent float64 `json:"cpu_percent"`
+	MemUsage   string  `json:"mem_usage,omitempty"`
+	NetIO      string  `json:"net_io,omitempty"`
+}
+
+type SystemdService struct {
+	Name        string `json:"name"`
+	LoadState   string `json:"load_state"`
+	ActiveState string `json:"active_state"`
+	SubState    string `json:"sub_state"`
+	Description string `json:"description,omitempty"`
+}
+
+type SmartDisk struct {
+	Device       string `json:"device"`
+	Model        string `json:"model,omitempty"`
+	Serial       string `json:"serial,omitempty"`
+	Protocol     string `json:"protocol,omitempty"`
+	Healthy      bool   `json:"healthy"`
+	HealthStatus string `json:"health_status"`
+	TempC        int    `json:"temp_c,omitempty"`
+	WearPercent  int    `json:"wear_percent,omitempty"`
+	PowerOnHours int64  `json:"power_on_hours,omitempty"`
+}
+
+type ZFSPool struct {
+	Name          string `json:"name"`
+	SizeBytes     uint64 `json:"size_bytes"`
+	AllocBytes    uint64 `json:"alloc_bytes"`
+	FreeBytes     uint64 `json:"free_bytes"`
+	CapacityPct   int    `json:"capacity_pct"`
+	Fragmentation string `json:"fragmentation,omitempty"`
+	Health        string `json:"health"`
+	ScanStatus    string `json:"scan_status,omitempty"`
+}
+
+type NodeTelemetry struct {
+	NodeID              string           `json:"node_id"`
+	CollectedAt         int64            `json:"collected_at"`
+	Virtualization      string           `json:"virtualization,omitempty"`
+	CgroupCPULimitCores float64          `json:"cgroup_cpu_limit_cores,omitempty"`
+	CgroupMemUsedMB     uint64           `json:"cgroup_mem_used_mb,omitempty"`
+	CgroupMemLimitMB    uint64           `json:"cgroup_mem_limit_mb,omitempty"`
+	Containers          []ContainerStat  `json:"containers"`
+	Services            []SystemdService `json:"services"`
+	Disks               []SmartDisk      `json:"disks"`
+	ZFSPools            []ZFSPool        `json:"zfs_pools"`
+	Notes               []string         `json:"notes,omitempty"`
+}
+
+type ServiceLogsResponse struct {
+	Unit  string `json:"unit"`
+	Lines int    `json:"lines"`
+	Logs  string `json:"logs"`
+	Error string `json:"error,omitempty"`
+}
