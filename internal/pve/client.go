@@ -25,7 +25,7 @@ type Config struct {
 	Configured  bool   `json:"configured"`
 }
 
-// HostSummary represents aggregated hardware & memory budget telemetry for a PVE node (e.g. AMD 5700G 16GB).
+// HostSummary represents aggregated hardware & memory budget telemetry for a PVE node.
 type HostSummary struct {
 	Node                string  `json:"node"`
 	Status              string  `json:"status"`

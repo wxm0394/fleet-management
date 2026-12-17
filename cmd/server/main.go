@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"database/sql"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
@@ -323,9 +324,18 @@ func startAuthAttemptCleaner(cp *ControlPlane) {
 	}
 }
 
+func envOrDefault(keys []string, fallback string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return fallback
+}
+
 func main() {
-	addr := flag.String("listen", ":8080", "listen addr")
-	dbPath := flag.String("db", "fleet.db", "sqlite path")
+	addr := flag.String("listen", envOrDefault([]string{"FLEET_LISTEN_ADDR", "LISTEN_ADDR"}, ":8080"), "listen addr")
+	dbPath := flag.String("db", envOrDefault([]string{"FLEET_DB_PATH", "DATABASE_PATH"}, "fleet.db"), "sqlite path")
 	tlsCert := flag.String("tls-cert", os.Getenv("FLEET_TLS_CERT"), "TLS certificate file path")
 	tlsKey := flag.String("tls-key", os.Getenv("FLEET_TLS_KEY"), "TLS key file path")
 	trustProxyFlag := flag.Bool("trust-proxy-headers", false, "trust X-Forwarded-For and X-Real-IP headers from reverse proxy (default false)")
@@ -341,7 +351,7 @@ func main() {
 		}
 	}
 
-	adminPass := os.Getenv("FLEET_ADMIN_PASS")
+	adminPass := envOrDefault([]string{"FLEET_ADMIN_PASS", "ADMIN_PASSWORD"}, "")
 	generatedAdminPass := false
 	if adminPass == "" {
 		adminPass = generateRandomPassword(16)
@@ -425,8 +435,11 @@ func main() {
 	mux.HandleFunc("GET /api/v1/server-info", cp.handleServerInfo)
 	mux.HandleFunc("POST /api/v1/agent/register", cp.handleRegister)
 	mux.HandleFunc("GET /api/v1/agent/tunnel", cp.handleTunnel)
+	mux.HandleFunc("GET /api/v1/tokens", cp.handleListTokens)
 	mux.HandleFunc("POST /api/v1/tokens", cp.handleCreateToken)
+	mux.HandleFunc("DELETE /api/v1/tokens/{token}", cp.handleDeleteToken)
 	mux.HandleFunc("GET /api/v1/nodes", cp.handleListNodes)
+	mux.HandleFunc("DELETE /api/v1/nodes/{id}", cp.handleDeleteNode)
 	mux.HandleFunc("GET /api/v1/nodes/{id}/metrics", cp.handleNodeMetrics)
 	mux.HandleFunc("GET /api/v1/nodes/{id}/history", cp.handleNodeHistory)
 	mux.HandleFunc("GET /api/v1/pve/overview", cp.handlePVEOverview)
@@ -438,6 +451,7 @@ func main() {
 	mux.HandleFunc("/api/v1/dns-providers", cp.handleDNSProviders)
 	mux.HandleFunc("/api/v1/certificates", cp.handleCertificates)
 	mux.HandleFunc("/api/v1/routes", cp.handleProxyRoutes)
+	mux.HandleFunc("DELETE /api/v1/routes/{id}", cp.handleDeleteProxyRoute)
 	mux.HandleFunc("/api/v1/resources", cp.handleResources)
 	mux.HandleFunc("/api/v1/resources/notion-config", cp.handleNotionConfig)
 	mux.HandleFunc("POST /api/v1/resources/sync-notion", cp.handleNotionSync)
@@ -682,9 +696,6 @@ func (cp *ControlPlane) resolveNotionConfig() (string, string, bool) {
 		if strings.TrimSpace(rec.APIKey) != "" {
 			apiKey = strings.TrimSpace(rec.APIKey)
 		}
-	}
-	if dbID == "" {
-		dbID = "41918af3-0b67-8152-86a8-000b7b516d50"
 	}
 	return dbID, apiKey, apiKey != "" && dbID != ""
 }
@@ -1232,6 +1243,17 @@ func (cp *ControlPlane) newAgentClient(nodeID string) (*http.Client, error) {
 	return client, nil
 }
 
+func (cp *ControlPlane) newAgentClientWithTimeout(nodeID string, timeout time.Duration) (*http.Client, error) {
+	base, err := cp.newAgentClient(nodeID)
+	if err != nil {
+		return nil, err
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: base.Transport,
+	}, nil
+}
+
 func (cp *ControlPlane) getBreaker() *circuit.Registry {
 	cp.breakerOnce.Do(func() {
 		if cp.breaker == nil {
@@ -1336,8 +1358,10 @@ func (cp *ControlPlane) syncCaddyToNode(nodeID string) error {
 			})
 			if r.CertID != "" && !certMap[r.CertID] {
 				certMap[r.CertID] = true
-				cert, _ := cp.store.GetCertificate(r.CertID)
-				if cert != nil {
+				cert, err := cp.store.GetCertificate(r.CertID)
+				if err != nil {
+					log.Printf("[ERROR] Failed to load certificate %s for route %s (%s): %v", r.CertID, r.ID, r.Domain, err)
+				} else if cert != nil {
 					certs = append(certs, protocol.CertPair{
 						CertPEM: cert.CertPEM,
 						KeyPEM:  cert.KeyPEM,
@@ -1345,10 +1369,6 @@ func (cp *ControlPlane) syncCaddyToNode(nodeID string) error {
 				}
 			}
 		}
-	}
-
-	if len(routeRules) == 0 {
-		return nil
 	}
 
 	payload := protocol.CaddySyncPayload{
@@ -1383,6 +1403,50 @@ func (cp *ControlPlane) handleCreateToken(w http.ResponseWriter, r *http.Request
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]string{"bootstrap_token": tok})
+}
+
+func (cp *ControlPlane) handleListTokens(w http.ResponseWriter, r *http.Request) {
+	tokens, err := cp.store.ListBootstrapTokens()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(tokens)
+}
+
+func (cp *ControlPlane) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
+	tok := r.PathValue("token")
+	if err := cp.store.DeleteBootstrapToken(tok); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "token not found", http.StatusNotFound)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{"revoked": tok})
+}
+
+func (cp *ControlPlane) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
+	nodeID := r.PathValue("id")
+	if err := cp.store.DeleteNode(nodeID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "node not found", http.StatusNotFound)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if sessVal, ok := cp.sessions.LoadAndDelete(nodeID); ok {
+		_ = sessVal.(*yamux.Session).Close()
+	}
+	cp.agentClients.Delete(nodeID)
+	cp.metricsCache.Delete(nodeID)
+	cp.lastHistoryWrite.Delete(nodeID)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{"deleted": nodeID})
 }
 
 func applyCachedMetrics(node *store.NodeRecord, m protocol.NodeMetrics) {
@@ -1449,13 +1513,19 @@ func (cp *ControlPlane) handleNodeMetrics(w http.ResponseWriter, r *http.Request
 }
 
 func (cp *ControlPlane) handleNodeExec(w http.ResponseWriter, r *http.Request) {
-	c, err := cp.newAgentClient(r.PathValue("id"))
+	c, err := cp.newAgentClientWithTimeout(r.PathValue("id"), 5*time.Minute)
 	if err != nil {
 		http.Error(w, "node offline", 503)
 		return
 	}
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
-	resp, err := c.Post("http://agent/rpc/exec", "application/json", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, "http://agent/rpc/exec", bytes.NewReader(body))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.Do(req)
 	if err != nil {
 		http.Error(w, err.Error(), 502)
 		return
@@ -1642,6 +1712,28 @@ func (cp *ControlPlane) handleProxyRoutes(w http.ResponseWriter, r *http.Request
 	}
 }
 
+func (cp *ControlPlane) handleDeleteProxyRoute(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	route, err := cp.store.GetProxyRoute(id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "route not found", http.StatusNotFound)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if err := cp.store.DeleteProxyRoute(id); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if err := cp.syncCaddyToNode(route.NodeID); err != nil {
+		log.Printf("[!] Failed to sync caddy after deleting route %s on agent %s: %v", id, route.NodeID, err)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{"deleted": id})
+}
+
 func (cp *ControlPlane) handleNodeTags(w http.ResponseWriter, r *http.Request) {
 	nodeID := r.PathValue("id")
 	var req struct {
@@ -1688,8 +1780,19 @@ func nodeMatchesTargetTag(node store.NodeRecord, targetTag string) bool {
 				return true
 			}
 		}
+		return false
 	}
-	return strings.Contains(strings.ToLower(node.Tags), strings.ToLower(t))
+	// Legacy non-JSON comma-separated tag list: match exact tokens only, never substrings
+	raw := strings.TrimSpace(node.Tags)
+	if raw == "" || raw == "{}" || raw == "[]" {
+		return false
+	}
+	for _, part := range strings.Split(raw, ",") {
+		if strings.EqualFold(strings.TrimSpace(part), t) {
+			return true
+		}
+	}
+	return false
 }
 
 func (cp *ControlPlane) dispatchComposeStack(stackID, name, targetTag, yamlContent string) (string, []string, []string) {
@@ -1710,7 +1813,7 @@ func (cp *ControlPlane) dispatchComposeStack(stackID, name, targetTag, yamlConte
 		if !nodeMatchesTargetTag(n, targetTag) {
 			continue
 		}
-		client, err := cp.newAgentClient(n.ID)
+		client, err := cp.newAgentClientWithTimeout(n.ID, 10*time.Minute)
 		if err != nil {
 			continue
 		}
@@ -1771,20 +1874,37 @@ func (cp *ControlPlane) handleCreateStack(w http.ResponseWriter, r *http.Request
 
 func (cp *ControlPlane) handleNodeKeepalive(w http.ResponseWriter, r *http.Request) {
 	nodeID := r.PathValue("id")
-	val, ok := cp.sessions.Load(nodeID)
-	if !ok {
-		http.Error(w, "node offline", 503)
+	var req protocol.KeepaliveConfigRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, "invalid keepalive payload: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	session := val.(*yamux.Session)
-	targetURL, _ := url.Parse("http://agent/rpc/keepalive/config")
-	proxy := httputil.NewSingleHostReverseProxy(targetURL)
-	proxy.Transport = &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return session.Open()
-		},
+	if req.Enabled && req.TargetCPUPercent <= 0 {
+		req.TargetCPUPercent = 20
 	}
-	proxy.ServeHTTP(w, r)
+
+	client, err := cp.newAgentClient(nodeID)
+	if err != nil {
+		http.Error(w, "node offline", http.StatusServiceUnavailable)
+		return
+	}
+
+	payload, err := json.Marshal(req)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	resp, err := client.Post("http://agent/rpc/keepalive/config", "application/json", bytes.NewReader(payload))
+	if err != nil {
+		http.Error(w, "failed to reach agent: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, io.LimitReader(resp.Body, 1<<20))
 }
 
 func startCertRenewalInspector(cp *ControlPlane) {

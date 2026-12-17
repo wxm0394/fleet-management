@@ -435,6 +435,7 @@
         // Admin Key storage and fetch wrapper
         let adminKey = sessionStorage.getItem('adminKey');
         let cachedNodes = [];
+        const keepaliveEnabledNodes = new Set();
         let cachedResources = [];
 
         function escapeHTML(val) {
@@ -873,7 +874,11 @@
                         </div>
                     </div>
                     <button type="button" class="bg-purple-600 hover:bg-purple-700 text-white font-bold py-1.5 px-3 rounded text-sm w-full" data-node-action="open-terminal" data-node-id="${escapeHTML(node.id)}">WebSSH Terminal</button>
-                    <button type="button" class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-1.5 px-3 rounded text-sm w-full mt-1.5" data-node-action="edit-tags" data-node-id="${escapeHTML(node.id)}">Edit Tags</button>
+                    <div class="grid grid-cols-3 gap-1.5 mt-1.5">
+                        <button type="button" class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-1.5 px-2 rounded text-xs" data-node-action="edit-tags" data-node-id="${escapeHTML(node.id)}">Tags</button>
+                        <button type="button" class="${keepaliveEnabledNodes.has(node.id) ? 'bg-amber-600 hover:bg-amber-700' : 'bg-gray-700 hover:bg-gray-600'} text-white font-bold py-1.5 px-2 rounded text-xs" data-node-action="toggle-keepalive" data-node-id="${escapeHTML(node.id)}">${keepaliveEnabledNodes.has(node.id) ? 'Keepalive ON' : 'Keepalive'}</button>
+                        <button type="button" class="bg-red-700/80 hover:bg-red-600 text-white font-bold py-1.5 px-2 rounded text-xs" data-node-action="delete-node" data-node-id="${escapeHTML(node.id)}">Revoke</button>
+                    </div>
                 </div>
             `;
         };
@@ -1157,11 +1162,25 @@
         }
 
         // Keepalive config
-        function toggleKeepalive(nodeId, enabled) {
-            apiFetch(`/api/v1/nodes/${nodeId}/keepalive`, {
+        async function toggleKeepalive(nodeId, enabled, targetCpuPercent = 20) {
+            const resp = await apiFetch(`/api/v1/nodes/${encodeURIComponent(nodeId)}/keepalive`, {
                 method: 'POST',
-                body: JSON.stringify({ enabled })
+                body: JSON.stringify({ enabled, target_cpu_percent: targetCpuPercent })
             });
+            if (resp && resp.ok) {
+                if (enabled) keepaliveEnabledNodes.add(nodeId);
+                else keepaliveEnabledNodes.delete(nodeId);
+                fetchNodes();
+            }
+        }
+
+        async function deleteNode(nodeId) {
+            if (!confirm('Revoke and delete this node? Active tunnels and routes for this node will be removed.')) return;
+            const resp = await apiFetch(`/api/v1/nodes/${encodeURIComponent(nodeId)}`, { method: 'DELETE' });
+            if (resp && resp.ok) {
+                keepaliveEnabledNodes.delete(nodeId);
+                fetchNodes();
+            }
         }
 
         // Proxy Routes CRUD
@@ -1481,6 +1500,11 @@
             } else if (action === 'edit-tags') {
                 const node = cachedNodes.find(n => n.id === nodeId);
                 editNodeTags(nodeId, node ? (node.tags || []) : []);
+            } else if (action === 'toggle-keepalive') {
+                const nextEnabled = !keepaliveEnabledNodes.has(nodeId);
+                toggleKeepalive(nodeId, nextEnabled, 20);
+            } else if (action === 'delete-node') {
+                deleteNode(nodeId);
             }
         });
 

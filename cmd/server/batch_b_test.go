@@ -162,7 +162,7 @@ func TestProxmoxVENativeOverviewAndGuestActions(t *testing.T) {
 	defer ctrlSrv.Close()
 
 	// 1. Save PVE config via POST /api/v1/pve/config
-	cfgBody := `{"name":"家里 PVE 5700G","api_url":"` + mockPVE.URL + `","api_token":"root@pam!fleet=12345678-abcd-ef00-1122-334455667788","insecure_tls":true}`
+	cfgBody := `{"name":"Test PVE Host","api_url":"` + mockPVE.URL + `","api_token":"root@pam!fleet=12345678-abcd-ef00-1122-334455667788","insecure_tls":true}`
 	cfgReq, _ := http.NewRequest(http.MethodPost, ctrlSrv.URL+"/api/v1/pve/config", strings.NewReader(cfgBody))
 	cfgReq.Header.Set("X-Admin-Key", adminPass)
 	cfgResp, err := http.DefaultClient.Do(cfgReq)
