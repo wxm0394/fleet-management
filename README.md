@@ -59,6 +59,8 @@ curl -fsSL http://<server-ip>:8080/install.sh?token=<your-token> | sudo sh
 
 此命令全自动完成对应 CPU 架构（amd64 / arm64）的二进制下载、`/usr/local/bin/fleet-agent` 部署及 Systemd 服务开机自启配置。
 
+> **校验与传输安全说明**：`/install.sh` 内嵌的 SHA-256 校验用于防止下载损坏或截断；由于脚本和二进制同源下发，公网环境请务必通过 HTTPS（反向代理 TLS 或 `-tls-cert`/`-tls-key` 并设置 `FLEET_SERVER_URL=https://...`）防止中间人篡改。
+
 #### 方法 B：本地开发/调试启动
 ```bash
 go run ./cmd/agent -server http://localhost:8080 -bootstrap <your-token>
