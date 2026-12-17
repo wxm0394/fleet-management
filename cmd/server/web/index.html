@@ -1697,12 +1697,12 @@
             el.innerHTML = channels.map(ch => `
                 <div class="flex items-center justify-between bg-gray-900/70 border border-gray-700 rounded px-3 py-2">
                     <div>
-                        <span class="font-medium text-white">${escapeHtml(ch.name)}</span>
-                        <span class="ml-2 px-1.5 py-0.5 rounded bg-gray-700 text-gray-300 uppercase text-[10px]">${escapeHtml(ch.type)}</span>
+                        <span class="font-medium text-white">${escapeHTML(ch.name)}</span>
+                        <span class="ml-2 px-1.5 py-0.5 rounded bg-gray-700 text-gray-300 uppercase text-[10px]">${escapeHTML(ch.type)}</span>
                     </div>
                     <div class="flex items-center gap-2">
-                        <button data-test-channel="${escapeHtml(ch.id)}" class="text-blue-400 hover:underline">Test</button>
-                        <button data-del-channel="${escapeHtml(ch.id)}" class="text-red-400 hover:underline">Delete</button>
+                        <button data-test-channel="${escapeHTML(ch.id)}" class="text-blue-400 hover:underline">Test</button>
+                        <button data-del-channel="${escapeHTML(ch.id)}" class="text-red-400 hover:underline">Delete</button>
                     </div>
                 </div>
             `).join('');
@@ -1718,10 +1718,10 @@
             el.innerHTML = rules.map(r => `
                 <div class="flex items-center justify-between bg-gray-900/70 border border-gray-700 rounded px-3 py-2">
                     <div>
-                        <span class="font-medium text-white">${escapeHtml(r.name)}</span>
-                        <span class="ml-2 text-gray-400">${escapeHtml(r.metric)} (${Number(r.threshold)}, ${Number(r.duration_sec)}s / cd ${Number(r.cooldown_sec)}s)</span>
+                        <span class="font-medium text-white">${escapeHTML(r.name)}</span>
+                        <span class="ml-2 text-gray-400">${escapeHTML(r.metric)} (${Number(r.threshold)}, ${Number(r.duration_sec)}s / cd ${Number(r.cooldown_sec)}s)</span>
                     </div>
-                    <button data-del-rule="${escapeHtml(r.id)}" class="text-red-400 hover:underline">Delete</button>
+                    <button data-del-rule="${escapeHTML(r.id)}" class="text-red-400 hover:underline">Delete</button>
                 </div>
             `).join('');
         }
@@ -1735,11 +1735,11 @@
             }
             body.innerHTML = events.map(ev => `
                 <tr>
-                    <td class="py-1.5 pr-3 whitespace-nowrap text-gray-400">${escapeHtml(new Date(ev.created_at * 1000).toLocaleString())}</td>
-                    <td class="py-1.5 pr-3"><span class="px-1.5 py-0.5 rounded ${ev.severity === 'critical' ? 'bg-red-900 text-red-200' : 'bg-amber-900 text-amber-200'}">${escapeHtml(ev.severity)}</span></td>
-                    <td class="py-1.5 pr-3">${escapeHtml(ev.target_name || ev.target_id)}</td>
-                    <td class="py-1.5 pr-3">${escapeHtml(ev.message)}</td>
-                    <td class="py-1.5">${ev.notified ? '<span class="text-emerald-400">Sent</span>' : (ev.notify_error ? '<span class="text-red-400">' + escapeHtml(ev.notify_error) + '</span>' : '<span class="text-gray-500">-</span>')}</td>
+                    <td class="py-1.5 pr-3 whitespace-nowrap text-gray-400">${escapeHTML(new Date(ev.created_at * 1000).toLocaleString())}</td>
+                    <td class="py-1.5 pr-3"><span class="px-1.5 py-0.5 rounded ${ev.severity === 'critical' ? 'bg-red-900 text-red-200' : 'bg-amber-900 text-amber-200'}">${escapeHTML(ev.severity)}</span></td>
+                    <td class="py-1.5 pr-3">${escapeHTML(ev.target_name || ev.target_id)}</td>
+                    <td class="py-1.5 pr-3">${escapeHTML(ev.message)}</td>
+                    <td class="py-1.5">${ev.notified ? '<span class="text-emerald-400">Sent</span>' : (ev.notify_error ? '<span class="text-red-400">' + escapeHTML(ev.notify_error) + '</span>' : '<span class="text-gray-500">-</span>')}</td>
                 </tr>
             `).join('');
         }
@@ -1753,12 +1753,12 @@
             }
             body.innerHTML = logs.map(l => `
                 <tr>
-                    <td class="py-1.5 pr-3 whitespace-nowrap text-gray-400">${escapeHtml(new Date(l.created_at * 1000).toLocaleString())}</td>
-                    <td class="py-1.5 pr-3 font-mono text-blue-300">${escapeHtml(l.action)}</td>
-                    <td class="py-1.5 pr-3 font-mono">${escapeHtml(l.actor_ip)}</td>
-                    <td class="py-1.5 pr-3 font-mono">${escapeHtml(l.target_name || l.target_id || '-')}</td>
-                    <td class="py-1.5 pr-3"><span class="${l.status === 'ok' ? 'text-emerald-400' : (l.status === 'rejected' ? 'text-amber-400' : 'text-red-400')}">${escapeHtml(l.status)}</span></td>
-                    <td class="py-1.5 font-mono text-gray-400">${escapeHtml(l.detail || '')}</td>
+                    <td class="py-1.5 pr-3 whitespace-nowrap text-gray-400">${escapeHTML(new Date(l.created_at * 1000).toLocaleString())}</td>
+                    <td class="py-1.5 pr-3 font-mono text-blue-300">${escapeHTML(l.action)}</td>
+                    <td class="py-1.5 pr-3 font-mono">${escapeHTML(l.actor_ip)}</td>
+                    <td class="py-1.5 pr-3 font-mono">${escapeHTML(l.target_name || l.target_id || '-')}</td>
+                    <td class="py-1.5 pr-3"><span class="${l.status === 'ok' ? 'text-emerald-400' : (l.status === 'rejected' ? 'text-amber-400' : 'text-red-400')}">${escapeHTML(l.status)}</span></td>
+                    <td class="py-1.5 font-mono text-gray-400">${escapeHTML(l.detail || '')}</td>
                 </tr>
             `).join('');
         }
