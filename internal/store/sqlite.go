@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -29,6 +30,8 @@ type NodeRecord struct {
 	Arch                string                `json:"arch"`
 	RemoteIP            string                `json:"remote_ip"`
 	Tags                string                `json:"tags"`
+	KeepaliveEnabled    bool                  `json:"keepalive_enabled"`
+	KeepaliveCPUPercent int                   `json:"keepalive_cpu_percent"`
 	CreatedAt           int64                 `json:"created_at"`
 	LastSeen            int64                 `json:"last_seen"`
 	Online              bool                  `json:"online"`
@@ -114,6 +117,20 @@ type ComposeStackRecord struct {
 	UpdatedAt   int64  `json:"updated_at"`
 }
 
+type ComposeDeployJobRecord struct {
+	ID             string   `json:"job_id"`
+	StackID        string   `json:"stack_id"`
+	Name           string   `json:"name"`
+	TargetTag      string   `json:"target_tag"`
+	Status         string   `json:"status"`
+	TotalNodes     int      `json:"total_nodes"`
+	CompletedNodes int      `json:"completed_nodes"`
+	DeployedNodes  []string `json:"deployed_nodes"`
+	Errors         []string `json:"errors"`
+	CreatedAt      int64    `json:"created_at"`
+	UpdatedAt      int64    `json:"updated_at"`
+}
+
 type FreeResourceRecord struct {
 	ID        string `json:"id"`
 	Name      string `json:"name"`
@@ -163,6 +180,8 @@ func NewSQLiteStore(dbPath string) (*Store, error) {
 		arch TEXT NOT NULL,
 		remote_ip TEXT NOT NULL,
 		tags TEXT DEFAULT '[]',
+		keepalive_enabled INTEGER DEFAULT 0,
+		keepalive_cpu_percent INTEGER DEFAULT 20,
 		created_at INTEGER NOT NULL,
 		last_seen INTEGER NOT NULL
 	) WITHOUT ROWID;
@@ -205,6 +224,20 @@ func NewSQLiteStore(dbPath string) (*Store, error) {
 		target_tag TEXT,
 		yaml_content TEXT,
 		status TEXT DEFAULT 'pending',
+		updated_at INTEGER NOT NULL
+	) WITHOUT ROWID;
+
+	CREATE TABLE IF NOT EXISTS compose_deploy_jobs (
+		id TEXT PRIMARY KEY NOT NULL,
+		stack_id TEXT NOT NULL,
+		name TEXT NOT NULL,
+		target_tag TEXT,
+		status TEXT NOT NULL DEFAULT 'running',
+		total_nodes INTEGER DEFAULT 0,
+		completed_nodes INTEGER DEFAULT 0,
+		deployed_nodes_json TEXT DEFAULT '[]',
+		errors_json TEXT DEFAULT '[]',
+		created_at INTEGER NOT NULL,
 		updated_at INTEGER NOT NULL
 	) WITHOUT ROWID;
 
@@ -255,6 +288,9 @@ func NewSQLiteStore(dbPath string) (*Store, error) {
 		return nil, err
 	}
 	_, _ = db.Exec(`UPDATE nodes SET tags = '[]' WHERE tags = '{}' OR tags = ''`)
+	_, _ = db.Exec(`ALTER TABLE nodes ADD COLUMN keepalive_enabled INTEGER DEFAULT 0`)
+	_, _ = db.Exec(`ALTER TABLE nodes ADD COLUMN keepalive_cpu_percent INTEGER DEFAULT 20`)
+	_, _ = db.Exec(`UPDATE compose_deploy_jobs SET status = 'failed', errors_json = '["interrupted by control plane restart"]', updated_at = ? WHERE status = 'running'`, time.Now().Unix())
 	ConfigureEncryptionKeyPath(dbPath)
 	if err := InitEncryptionKey(); err != nil {
 		_ = db.Close()
@@ -488,7 +524,7 @@ func (s *Store) AuthenticateNode(nodeID, secret, remoteIP string) bool {
 }
 
 func (s *Store) ListNodes() ([]NodeRecord, error) {
-	rows, err := s.db.Query(`SELECT id, hostname, os, arch, remote_ip, tags, created_at, last_seen FROM nodes ORDER BY id DESC`)
+	rows, err := s.db.Query(`SELECT id, hostname, os, arch, remote_ip, tags, COALESCE(keepalive_enabled, 0), COALESCE(keepalive_cpu_percent, 20), created_at, last_seen FROM nodes ORDER BY id DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -497,12 +533,45 @@ func (s *Store) ListNodes() ([]NodeRecord, error) {
 	var list []NodeRecord
 	for rows.Next() {
 		var n NodeRecord
-		if err := rows.Scan(&n.ID, &n.Hostname, &n.OS, &n.Arch, &n.RemoteIP, &n.Tags, &n.CreatedAt, &n.LastSeen); err != nil {
+		var kaEnabled int
+		if err := rows.Scan(&n.ID, &n.Hostname, &n.OS, &n.Arch, &n.RemoteIP, &n.Tags, &kaEnabled, &n.KeepaliveCPUPercent, &n.CreatedAt, &n.LastSeen); err != nil {
 			return nil, err
 		}
+		n.KeepaliveEnabled = kaEnabled == 1
 		list = append(list, n)
 	}
 	return list, nil
+}
+
+func (s *Store) GetNodeKeepalive(nodeID string) (bool, int, error) {
+	var enabledInt, cpuPct int
+	err := s.db.QueryRow(`SELECT COALESCE(keepalive_enabled, 0), COALESCE(keepalive_cpu_percent, 20) FROM nodes WHERE id = ?`, nodeID).Scan(&enabledInt, &cpuPct)
+	if err != nil {
+		return false, 0, err
+	}
+	if cpuPct <= 0 {
+		cpuPct = 20
+	}
+	return enabledInt == 1, cpuPct, nil
+}
+
+func (s *Store) UpdateNodeKeepalive(nodeID string, enabled bool, targetCPU int) error {
+	enabledInt := 0
+	if enabled {
+		enabledInt = 1
+	}
+	if targetCPU <= 0 {
+		targetCPU = 20
+	}
+	res, err := s.db.Exec(`UPDATE nodes SET keepalive_enabled = ?, keepalive_cpu_percent = ? WHERE id = ?`, enabledInt, targetCPU, nodeID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 // DNS Provider CRUD
@@ -847,6 +916,52 @@ func (s *Store) UpdateComposeStackStatus(id string, status string) error {
 func (s *Store) DeleteComposeStack(id string) error {
 	_, err := s.db.Exec(`DELETE FROM compose_stacks WHERE id = ?`, id)
 	return err
+}
+
+func (s *Store) CreateComposeDeployJob(stackID, name, targetTag string, totalNodes int) (string, error) {
+	id, err := uuid.NewV7()
+	if err != nil {
+		return "", err
+	}
+	now := time.Now().Unix()
+	_, err = s.db.Exec(
+		`INSERT INTO compose_deploy_jobs (id, stack_id, name, target_tag, status, total_nodes, completed_nodes, deployed_nodes_json, errors_json, created_at, updated_at) VALUES (?, ?, ?, ?, 'running', ?, 0, '[]', '[]', ?, ?)`,
+		id.String(), stackID, name, targetTag, totalNodes, now, now,
+	)
+	if err != nil {
+		return "", err
+	}
+	return id.String(), nil
+}
+
+func (s *Store) UpdateComposeDeployJob(jobID, status string, completedNodes int, deployedNodes, deployErrors []string) error {
+	if deployedNodes == nil {
+		deployedNodes = []string{}
+	}
+	if deployErrors == nil {
+		deployErrors = []string{}
+	}
+	nodesJSON, _ := json.Marshal(deployedNodes)
+	errsJSON, _ := json.Marshal(deployErrors)
+	_, err := s.db.Exec(
+		`UPDATE compose_deploy_jobs SET status = ?, completed_nodes = ?, deployed_nodes_json = ?, errors_json = ?, updated_at = ? WHERE id = ?`,
+		status, completedNodes, string(nodesJSON), string(errsJSON), time.Now().Unix(), jobID,
+	)
+	return err
+}
+
+func (s *Store) GetComposeDeployJob(jobID string) (*ComposeDeployJobRecord, error) {
+	row := s.db.QueryRow(`SELECT id, stack_id, name, COALESCE(target_tag, ''), status, total_nodes, completed_nodes, COALESCE(deployed_nodes_json, '[]'), COALESCE(errors_json, '[]'), created_at, updated_at FROM compose_deploy_jobs WHERE id = ?`, jobID)
+	var r ComposeDeployJobRecord
+	var nodesJSON, errsJSON string
+	if err := row.Scan(&r.ID, &r.StackID, &r.Name, &r.TargetTag, &r.Status, &r.TotalNodes, &r.CompletedNodes, &nodesJSON, &errsJSON, &r.CreatedAt, &r.UpdatedAt); err != nil {
+		return nil, err
+	}
+	r.DeployedNodes = []string{}
+	r.Errors = []string{}
+	_ = json.Unmarshal([]byte(nodesJSON), &r.DeployedNodes)
+	_ = json.Unmarshal([]byte(errsJSON), &r.Errors)
+	return &r, nil
 }
 
 func (s *Store) UpdateProxyRouteSyncStatusByNode(nodeID, syncStatus string) error {

@@ -890,6 +890,8 @@
                 if (!response.ok) return;
                 const nodes = await response.json();
                 cachedNodes = Array.isArray(nodes) ? nodes : [];
+                keepaliveEnabledNodes.clear();
+                cachedNodes.forEach(n => { if (n.keepalive_enabled) keepaliveEnabledNodes.add(n.id); });
                 nodesContainer.innerHTML = cachedNodes.map(node => nodeTemplate(node)).join('');
                 const datalist = document.getElementById('route-nodes-datalist');
                 if (datalist) {
@@ -1246,7 +1248,7 @@
                         <span class="font-bold text-white">${escapeHTML(s.name)}</span>
                         <span class="ml-2 text-gray-400">target: <code class="text-teal-300">${escapeHTML(s.target_tag || 'all')}</code></span>
                     </div>
-                    <span class="px-2 py-0.5 rounded text-xs font-semibold ${s.status === 'deployed' ? 'bg-green-900/60 text-green-300' : (s.status === 'failed' ? 'bg-red-900/60 text-red-300' : 'bg-gray-700 text-gray-300')}">${escapeHTML(s.status || 'pending')}</span>
+                    <span class="px-2 py-0.5 rounded text-xs font-semibold ${s.status === 'deployed' ? 'bg-green-900/60 text-green-300' : (s.status === 'failed' ? 'bg-red-900/60 text-red-300' : (s.status === 'deploying' ? 'bg-blue-900/60 text-blue-300' : 'bg-gray-700 text-gray-300'))}">${escapeHTML(s.status || 'pending')}</span>
                 </div>
             `).join('');
         }
@@ -1267,8 +1269,29 @@
             });
             if (res.ok) {
                 const data = await res.json();
-                if (statusEl) statusEl.textContent = `Status: ${data.status} (${(data.deployed_nodes || []).length} node(s))`;
                 fetchComposeStacks();
+                if (data.job_id && data.status === 'running') {
+                    if (statusEl) statusEl.textContent = `Deploying asynchronously... (0 / ${data.total_nodes || 0} nodes)`;
+                    const pollJob = async () => {
+                        for (let attempt = 0; attempt < 400; attempt++) {
+                            await new Promise(r => setTimeout(r, 1500));
+                            const jRes = await apiFetch(`/api/v1/stacks/jobs/${encodeURIComponent(data.job_id)}`);
+                            if (!jRes || !jRes.ok) break;
+                            const job = await jRes.json();
+                            if (job.status === 'running') {
+                                if (statusEl) statusEl.textContent = `Deploying... (${job.completed_nodes || 0} / ${job.total_nodes || 0} nodes)`;
+                                continue;
+                            }
+                            const errSuffix = (job.errors && job.errors.length) ? ` · Errors: ${job.errors.join('; ')}` : '';
+                            if (statusEl) statusEl.textContent = `Status: ${job.status} (${(job.deployed_nodes || []).length}/${job.total_nodes || 0} node(s))${errSuffix}`;
+                            fetchComposeStacks();
+                            return;
+                        }
+                    };
+                    pollJob();
+                } else {
+                    if (statusEl) statusEl.textContent = `Status: ${data.status} (${(data.deployed_nodes || []).length} node(s))`;
+                }
             } else {
                 if (statusEl) statusEl.textContent = 'Deploy failed.';
             }

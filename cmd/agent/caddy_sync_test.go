@@ -129,7 +129,7 @@ func newStrictMockCaddy(t *testing.T, initialConfig map[string]any) (*httptest.S
 				cur = next
 			}
 			leaf := parts[len(parts)-1]
-			if existing, exists := cur[leaf]; exists && existing != nil {
+			if _, exists := cur[leaf]; exists {
 				http.Error(w, "key already exists: "+leaf, http.StatusConflict)
 				return
 			}
@@ -182,7 +182,7 @@ func newStrictMockCaddy(t *testing.T, initialConfig map[string]any) (*httptest.S
 				cur = next
 			}
 			leaf := parts[len(parts)-1]
-			if existing, exists := cur[leaf]; !exists || existing == nil {
+			if _, exists := cur[leaf]; !exists {
 				http.Error(w, "key does not exist for PATCH: "+leaf, http.StatusNotFound)
 				return
 			}
@@ -506,5 +506,79 @@ func TestAgentCaddyIncrementalSyncConcurrentSerialization(t *testing.T) {
 	close(errs)
 	for msg := range errs {
 		t.Fatalf("concurrent Caddy sync failed: %s", msg)
+	}
+}
+
+func TestAgentCaddyExcludesLoopback443AndHandlesNullRoutesAndPreDeletesFleetSrv(t *testing.T) {
+	// Case 1: loopback 127.0.0.1:443 must NOT be treated as a public :443 shared server
+	initialLoopback := map[string]any{
+		"apps": map[string]any{
+			"http": map[string]any{
+				"servers": map[string]any{
+					"srv_local": map[string]any{
+						"listen": []any{"127.0.0.1:443", "[::1]:443"},
+						"routes": []any{},
+					},
+				},
+			},
+		},
+	}
+	mockLB, muLB, cfgLB := newStrictMockCaddy(t, initialLoopback)
+	defer mockLB.Close()
+	origURL := caddyAdminBaseURL
+	caddyAdminBaseURL = mockLB.URL
+	defer func() { caddyAdminBaseURL = origURL }()
+
+	resLB := sendCaddySync(t, protocol.CaddySyncPayload{
+		Routes: []protocol.RouteRule{{ID: "r1", Domain: "pub.example.com", Upstream: "127.0.0.1:7000"}},
+	})
+	if !resLB.Success {
+		t.Fatalf("sync with loopback-only :443 failed: %+v", resLB)
+	}
+	muLB.Lock()
+	serversLB := (*cfgLB)["apps"].(map[string]any)["http"].(map[string]any)["servers"].(map[string]any)
+	_, hasFleetLB := serversLB["fleet_srv"]
+	lbRoutes := serversLB["srv_local"].(map[string]any)["routes"].([]any)
+	muLB.Unlock()
+	if !hasFleetLB || len(lbRoutes) != 0 {
+		t.Fatalf("expected standalone fleet_srv created and loopback srv_local untouched, got fleet=%v lbRoutes=%d", hasFleetLB, len(lbRoutes))
+	}
+
+	// Case 2: shared :443 server has `"routes": null` AND stale fleet_srv holds same @id fleet_route_r1
+	initialNullAndStale := map[string]any{
+		"apps": map[string]any{
+			"http": map[string]any{
+				"servers": map[string]any{
+					"srv0": map[string]any{
+						"listen": []any{":443"},
+						"routes": nil,
+					},
+					"fleet_srv": map[string]any{
+						"listen": []any{":8443"},
+						"routes": []any{
+							map[string]any{"@id": "fleet_route_r1"},
+						},
+					},
+				},
+			},
+		},
+	}
+	mockNS, muNS, cfgNS := newStrictMockCaddy(t, initialNullAndStale)
+	defer mockNS.Close()
+	caddyAdminBaseURL = mockNS.URL
+
+	resNS := sendCaddySync(t, protocol.CaddySyncPayload{
+		Routes: []protocol.RouteRule{{ID: "r1", Domain: "nullroutes.example.com", Upstream: "127.0.0.1:7001"}},
+	})
+	if !resNS.Success {
+		t.Fatalf("sync with routes:null + stale fleet_srv failed: %+v", resNS)
+	}
+	muNS.Lock()
+	serversNS := (*cfgNS)["apps"].(map[string]any)["http"].(map[string]any)["servers"].(map[string]any)
+	_, stillHasFleet := serversNS["fleet_srv"]
+	srv0Routes := serversNS["srv0"].(map[string]any)["routes"].([]any)
+	muNS.Unlock()
+	if stillHasFleet || len(srv0Routes) != 1 {
+		t.Fatalf("expected fleet_srv deleted before write and srv0 updated via PATCH, got fleet=%v srv0Routes=%d", stillHasFleet, len(srv0Routes))
 	}
 }

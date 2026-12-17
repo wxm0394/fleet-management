@@ -43,6 +43,7 @@ func setupTestControlPlane(t *testing.T) (*ControlPlane, *httptest.Server, strin
 	mux.HandleFunc("/api/v1/routes", cp.handleProxyRoutes)
 	mux.HandleFunc("GET /api/v1/stacks", cp.handleListStacks)
 	mux.HandleFunc("POST /api/v1/stacks", cp.handleCreateStack)
+	mux.HandleFunc("GET /api/v1/stacks/jobs/{id}", cp.handleGetComposeJob)
 
 	srv := httptest.NewServer(adminAuthMiddleware(cp, adminPass, false, mux))
 	t.Cleanup(srv.Close)
@@ -234,19 +235,41 @@ func TestEndToEndYamuxMetricsAggregationComposeDispatchAndFailover(t *testing.T)
 	stackReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/stacks", strings.NewReader(stackPayload))
 	stackReq.Header.Set("X-Admin-Key", adminPass)
 	stackResp, err := http.DefaultClient.Do(stackReq)
-	if err != nil || stackResp.StatusCode != 200 {
-		t.Fatalf("POST /api/v1/stacks failed: %v", err)
+	if err != nil || stackResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST /api/v1/stacks expected 202 Accepted, got err=%v status=%v", err, stackResp)
 	}
 	var stackResult struct {
-		ID            string   `json:"id"`
-		Status        string   `json:"status"`
-		DeployedNodes []string `json:"deployed_nodes"`
+		ID     string `json:"id"`
+		JobID  string `json:"job_id"`
+		Status string `json:"status"`
 	}
 	_ = json.NewDecoder(stackResp.Body).Decode(&stackResult)
 	stackResp.Body.Close()
+	if stackResult.JobID == "" {
+		t.Fatalf("expected non-empty job_id, got %+v", stackResult)
+	}
 
-	if stackResult.Status != "deployed" || composeDeployedName != "monitoring-stack" || len(stackResult.DeployedNodes) != 1 {
-		t.Fatalf("expected compose stack deployed to pve node, got result=%+v deployedName=%s", stackResult, composeDeployedName)
+	var jobResult struct {
+		Status        string   `json:"status"`
+		DeployedNodes []string `json:"deployed_nodes"`
+	}
+	for i := 0; i < 40; i++ {
+		jReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/stacks/jobs/"+stackResult.JobID, nil)
+		jReq.Header.Set("X-Admin-Key", adminPass)
+		jResp, err := http.DefaultClient.Do(jReq)
+		if err != nil {
+			t.Fatalf("GET compose job failed: %v", err)
+		}
+		_ = json.NewDecoder(jResp.Body).Decode(&jobResult)
+		jResp.Body.Close()
+		if jobResult.Status != "running" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	if jobResult.Status != "deployed" || composeDeployedName != "monitoring-stack" || len(jobResult.DeployedNodes) != 1 {
+		t.Fatalf("expected compose stack deployed to pve node, got job=%+v deployedName=%s", jobResult, composeDeployedName)
 	}
 
 	// 5. Verify proxy route sync & failover degraded status on disconnect
