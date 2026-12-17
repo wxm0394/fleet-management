@@ -351,7 +351,13 @@ func main() {
 		}
 	}
 
-	adminPass := envOrDefault([]string{"FLEET_ADMIN_PASS", "ADMIN_PASSWORD"}, "")
+	adminPass := strings.TrimSpace(os.Getenv("FLEET_ADMIN_PASS"))
+	if adminPass == "" && strings.TrimSpace(os.Getenv("ADMIN_PASSWORD")) != "" {
+		log.Println("[WARN] Legacy env var ADMIN_PASSWORD is deprecated and ignored (to avoid weak docker-compose defaults); set FLEET_ADMIN_PASS instead.")
+	}
+	if strings.EqualFold(adminPass, "admin123") {
+		log.Fatal("[FATAL] Refusing to start with weak default password 'admin123'. Please set a strong FLEET_ADMIN_PASS.")
+	}
 	generatedAdminPass := false
 	if adminPass == "" {
 		adminPass = generateRandomPassword(16)

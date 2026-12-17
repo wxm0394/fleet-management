@@ -415,8 +415,12 @@ func (s *Store) DeleteNode(id string) error {
 	if n == 0 {
 		return sql.ErrNoRows
 	}
-	_, _ = tx.Exec(`DELETE FROM proxy_routes WHERE node_id = ?`, id)
-	_, _ = tx.Exec(`DELETE FROM metrics_history WHERE node_id = ?`, id)
+	if _, err := tx.Exec(`DELETE FROM proxy_routes WHERE node_id = ?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM node_metrics_history WHERE node_id = ?`, id); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
