@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -508,6 +509,9 @@ func main() {
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("[WARN] Graceful HTTP shutdown error: %v", err)
 	}
+	if err := st.Close(); err != nil {
+		log.Printf("[WARN] SQLite close error: %v", err)
+	}
 }
 
 func (cp *ControlPlane) handleResources(w http.ResponseWriter, r *http.Request) {
@@ -556,10 +560,37 @@ func (cp *ControlPlane) handleServerInfo(w http.ResponseWriter, r *http.Request)
 	_ = json.NewEncoder(w).Encode(map[string]string{"server_url": serverURL})
 }
 
+type cachedFileHash struct {
+	modTime int64
+	size    int64
+	sha256  string
+}
+
+var (
+	fileHashCacheMu sync.Mutex
+	fileHashCache   = map[string]cachedFileHash{}
+	bootTokenRe     = regexp.MustCompile(`^boot_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+)
+
 func fileSHA256Hex(path string) string {
-	if strings.TrimSpace(path) == "" {
+	path = strings.TrimSpace(path)
+	if path == "" {
 		return ""
 	}
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return ""
+	}
+	modTime := info.ModTime().UnixNano()
+	size := info.Size()
+
+	fileHashCacheMu.Lock()
+	if cached, ok := fileHashCache[path]; ok && cached.modTime == modTime && cached.size == size {
+		fileHashCacheMu.Unlock()
+		return cached.sha256
+	}
+	fileHashCacheMu.Unlock()
+
 	f, err := os.Open(path)
 	if err != nil {
 		return ""
@@ -569,7 +600,12 @@ func fileSHA256Hex(path string) string {
 	if _, err := io.Copy(h, f); err != nil {
 		return ""
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	sum := hex.EncodeToString(h.Sum(nil))
+
+	fileHashCacheMu.Lock()
+	fileHashCache[path] = cachedFileHash{modTime: modTime, size: size, sha256: sum}
+	fileHashCacheMu.Unlock()
+	return sum
 }
 
 func (cp *ControlPlane) handleInstallScript(w http.ResponseWriter, r *http.Request) {
@@ -578,9 +614,16 @@ func (cp *ControlPlane) handleInstallScript(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	token := r.URL.Query().Get("token")
-	if token == "" {
-		http.Error(w, "Missing token parameter", http.StatusBadRequest)
+	token := strings.TrimSpace(r.URL.Query().Get("token"))
+	if !bootTokenRe.MatchString(token) {
+		http.Error(w, "Invalid bootstrap token format (expected boot_<UUID>)", http.StatusBadRequest)
+		return
+	}
+
+	shaAMD64 := fileSHA256Hex(cp.agentAMD64Path)
+	shaARM64 := fileSHA256Hex(cp.agentARM64Path)
+	if shaAMD64 == "" && shaARM64 == "" {
+		http.Error(w, "Agent binaries unavailable on control plane; cannot generate verified install script", http.StatusInternalServerError)
 		return
 	}
 
@@ -603,9 +646,11 @@ ARCH=$(uname -m)
 case "$ARCH" in
     x86_64|amd64)
         AGENT_ARCH="amd64"
+        EXPECTED_SHA256="{{.SHA256AMD64}}"
         ;;
     aarch64|arm64)
         AGENT_ARCH="arm64"
+        EXPECTED_SHA256="{{.SHA256ARM64}}"
         ;;
     *)
         echo "[-] Unsupported architecture: $ARCH"
@@ -613,35 +658,32 @@ case "$ARCH" in
         ;;
 esac
 
-DOWNLOAD_URL="{{.ServerURL}}/fleet-agent-linux-${AGENT_ARCH}"
-EXPECTED_SHA256=""
-if [ "$AGENT_ARCH" = "amd64" ]; then
-    EXPECTED_SHA256="{{.SHA256AMD64}}"
-elif [ "$AGENT_ARCH" = "arm64" ]; then
-    EXPECTED_SHA256="{{.SHA256ARM64}}"
+if [ -z "$EXPECTED_SHA256" ]; then
+    echo "[-] SHA-256 checksum for ${AGENT_ARCH} is unavailable on control plane; aborting installation."
+    exit 1
 fi
 
-TMP_BIN="/tmp/fleet-agent.$$"
+DOWNLOAD_URL="{{.ServerURL}}/fleet-agent-linux-${AGENT_ARCH}"
+TMP_BIN=$(mktemp /tmp/fleet-agent.XXXXXX)
+trap 'rm -f "$TMP_BIN"' EXIT
+
 echo "[+] Downloading fleet-agent (${AGENT_ARCH}) from ${DOWNLOAD_URL}..."
 curl -fsSL "$DOWNLOAD_URL" -o "$TMP_BIN"
 
-if [ -n "$EXPECTED_SHA256" ]; then
-    if command -v sha256sum >/dev/null 2>&1; then
-        ACTUAL_SHA256=$(sha256sum "$TMP_BIN" | awk '{print $1}')
-    elif command -v shasum >/dev/null 2>&1; then
-        ACTUAL_SHA256=$(shasum -a 256 "$TMP_BIN" | awk '{print $1}')
-    else
-        echo "[-] Neither sha256sum nor shasum found to verify binary checksum"
-        rm -f "$TMP_BIN"
-        exit 1
-    fi
-    if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
-        echo "[-] Checksum mismatch! expected=${EXPECTED_SHA256} actual=${ACTUAL_SHA256}"
-        rm -f "$TMP_BIN"
-        exit 1
-    fi
-    echo "[+] Binary SHA-256 verified: ${ACTUAL_SHA256}"
+if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL_SHA256=$(sha256sum "$TMP_BIN" | awk '{print $1}')
+elif command -v shasum >/dev/null 2>&1; then
+    ACTUAL_SHA256=$(shasum -a 256 "$TMP_BIN" | awk '{print $1}')
+else
+    echo "[-] Neither sha256sum nor shasum found to verify binary checksum"
+    exit 1
 fi
+
+if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+    echo "[-] Checksum mismatch! expected=${EXPECTED_SHA256} actual=${ACTUAL_SHA256}"
+    exit 1
+fi
+echo "[+] Binary SHA-256 verified: ${ACTUAL_SHA256}"
 
 mv "$TMP_BIN" /usr/local/bin/fleet-agent
 chmod +x /usr/local/bin/fleet-agent
@@ -666,9 +708,10 @@ EOF
 
 mkdir -p /var/lib/fleet-agent
 
-echo "[+] Enabling and starting fleet-agent service..."
+echo "[+] Enabling and restarting fleet-agent service..."
 systemctl daemon-reload
-systemctl enable --now fleet-agent
+systemctl enable fleet-agent
+systemctl restart fleet-agent
 
 echo "[+] Fleet Agent installation complete!"
 `
@@ -682,8 +725,8 @@ echo "[+] Fleet Agent installation complete!"
 	data := map[string]string{
 		"ServerURL":   serverURL,
 		"Token":       token,
-		"SHA256AMD64": fileSHA256Hex(cp.agentAMD64Path),
-		"SHA256ARM64": fileSHA256Hex(cp.agentARM64Path),
+		"SHA256AMD64": shaAMD64,
+		"SHA256ARM64": shaARM64,
 	}
 
 	var buf bytes.Buffer
