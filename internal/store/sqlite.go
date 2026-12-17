@@ -109,12 +109,16 @@ type ProxyRouteRecord struct {
 }
 
 type ComposeStackRecord struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	TargetTag   string `json:"target_tag"`
-	YAMLContent string `json:"yaml_content"`
-	Status      string `json:"status"`
-	UpdatedAt   int64  `json:"updated_at"`
+	ID               string   `json:"id"`
+	Name             string   `json:"name"`
+	TargetTag        string   `json:"target_tag"`
+	YAMLContent      string   `json:"yaml_content"`
+	Status           string   `json:"status"`
+	UpdatedAt        int64    `json:"updated_at"`
+	LastJobID        string   `json:"last_job_id,omitempty"`
+	LastJobCompleted int      `json:"last_job_completed,omitempty"`
+	LastJobTotal     int      `json:"last_job_total,omitempty"`
+	LastJobErrors    []string `json:"last_job_errors,omitempty"`
 }
 
 type ComposeDeployJobRecord struct {
@@ -291,6 +295,7 @@ func NewSQLiteStore(dbPath string) (*Store, error) {
 	_, _ = db.Exec(`ALTER TABLE nodes ADD COLUMN keepalive_enabled INTEGER DEFAULT 0`)
 	_, _ = db.Exec(`ALTER TABLE nodes ADD COLUMN keepalive_cpu_percent INTEGER DEFAULT 20`)
 	_, _ = db.Exec(`UPDATE compose_deploy_jobs SET status = 'failed', errors_json = '["interrupted by control plane restart"]', updated_at = ? WHERE status = 'running'`, time.Now().Unix())
+	_, _ = db.Exec(`UPDATE compose_stacks SET status = 'failed', updated_at = ? WHERE status = 'deploying'`, time.Now().Unix())
 	ConfigureEncryptionKeyPath(dbPath)
 	if err := InitEncryptionKey(); err != nil {
 		_ = db.Close()
@@ -543,16 +548,23 @@ func (s *Store) ListNodes() ([]NodeRecord, error) {
 	return list, nil
 }
 
+func clampKeepaliveCPU(v int) int {
+	if v <= 0 {
+		return 20
+	}
+	if v > 95 {
+		return 95
+	}
+	return v
+}
+
 func (s *Store) GetNodeKeepalive(nodeID string) (bool, int, error) {
 	var enabledInt, cpuPct int
 	err := s.db.QueryRow(`SELECT COALESCE(keepalive_enabled, 0), COALESCE(keepalive_cpu_percent, 20) FROM nodes WHERE id = ?`, nodeID).Scan(&enabledInt, &cpuPct)
 	if err != nil {
 		return false, 0, err
 	}
-	if cpuPct <= 0 {
-		cpuPct = 20
-	}
-	return enabledInt == 1, cpuPct, nil
+	return enabledInt == 1, clampKeepaliveCPU(cpuPct), nil
 }
 
 func (s *Store) UpdateNodeKeepalive(nodeID string, enabled bool, targetCPU int) error {
@@ -560,9 +572,7 @@ func (s *Store) UpdateNodeKeepalive(nodeID string, enabled bool, targetCPU int) 
 	if enabled {
 		enabledInt = 1
 	}
-	if targetCPU <= 0 {
-		targetCPU = 20
-	}
+	targetCPU = clampKeepaliveCPU(targetCPU)
 	res, err := s.db.Exec(`UPDATE nodes SET keepalive_enabled = ?, keepalive_cpu_percent = ? WHERE id = ?`, enabledInt, targetCPU, nodeID)
 	if err != nil {
 		return err
@@ -895,17 +905,43 @@ func (s *Store) ListComposeStacks() ([]ComposeStackRecord, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
 	var list []ComposeStackRecord
 	for rows.Next() {
 		var r ComposeStackRecord
 		if err := rows.Scan(&r.ID, &r.Name, &r.TargetTag, &r.YAMLContent, &r.Status, &r.UpdatedAt); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
 		list = append(list, r)
 	}
+	// Must close rows before issuing follow-up queries because MaxOpenConns is 1.
+	_ = rows.Close()
+
+	for i := range list {
+		var jobID, errsJSON string
+		var completed, total int
+		err := s.db.QueryRow(
+			`SELECT id, completed_nodes, total_nodes, COALESCE(errors_json, '[]') FROM compose_deploy_jobs WHERE stack_id = ? ORDER BY created_at DESC LIMIT 1`,
+			list[i].ID,
+		).Scan(&jobID, &completed, &total, &errsJSON)
+		if err == nil {
+			list[i].LastJobID = jobID
+			list[i].LastJobCompleted = completed
+			list[i].LastJobTotal = total
+			var errs []string
+			if _ = json.Unmarshal([]byte(errsJSON), &errs); len(errs) > 0 {
+				list[i].LastJobErrors = errs
+			}
+		}
+	}
 	return list, nil
+}
+
+func (s *Store) HasRunningComposeJobByName(name string) (bool, error) {
+	var count int
+	err := s.db.QueryRow(`SELECT COUNT(1) FROM compose_deploy_jobs WHERE name = ? AND status = 'running'`, name).Scan(&count)
+	return count > 0, err
 }
 
 func (s *Store) UpdateComposeStackStatus(id string, status string) error {
