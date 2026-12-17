@@ -289,6 +289,59 @@ func NewSQLiteStore(dbPath string) (*Store, error) {
 		encrypted_api_key TEXT NOT NULL,
 		updated_at INTEGER NOT NULL
 	) WITHOUT ROWID;
+
+	CREATE TABLE IF NOT EXISTS alert_channels (
+		id TEXT PRIMARY KEY NOT NULL,
+		name TEXT NOT NULL,
+		type TEXT NOT NULL,
+		config_json TEXT NOT NULL,
+		enabled INTEGER DEFAULT 1,
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL
+	) WITHOUT ROWID;
+
+	CREATE TABLE IF NOT EXISTS alert_rules (
+		id TEXT PRIMARY KEY NOT NULL,
+		name TEXT NOT NULL,
+		metric TEXT NOT NULL,
+		threshold REAL DEFAULT 0,
+		duration_sec INTEGER DEFAULT 0,
+		cooldown_sec INTEGER DEFAULT 1800,
+		node_id TEXT DEFAULT '',
+		enabled INTEGER DEFAULT 1,
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL
+	) WITHOUT ROWID;
+
+	CREATE TABLE IF NOT EXISTS alert_events (
+		id TEXT PRIMARY KEY NOT NULL,
+		rule_id TEXT NOT NULL,
+		target_id TEXT NOT NULL,
+		target_name TEXT NOT NULL,
+		metric TEXT NOT NULL,
+		severity TEXT NOT NULL,
+		message TEXT NOT NULL,
+		value REAL DEFAULT 0,
+		notified INTEGER DEFAULT 0,
+		notify_error TEXT DEFAULT '',
+		created_at INTEGER NOT NULL
+	) WITHOUT ROWID;
+
+	CREATE INDEX IF NOT EXISTS idx_alert_events_created ON alert_events(created_at DESC);
+	CREATE INDEX IF NOT EXISTS idx_alert_events_rule_target ON alert_events(rule_id, target_id, created_at DESC);
+
+	CREATE TABLE IF NOT EXISTS audit_logs (
+		id TEXT PRIMARY KEY NOT NULL,
+		action TEXT NOT NULL,
+		actor_ip TEXT NOT NULL,
+		target_id TEXT DEFAULT '',
+		target_name TEXT DEFAULT '',
+		detail TEXT DEFAULT '',
+		status TEXT NOT NULL DEFAULT 'ok',
+		created_at INTEGER NOT NULL
+	) WITHOUT ROWID;
+
+	CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC);
 	`
 	if _, err := db.Exec(schema); err != nil {
 		return nil, err
