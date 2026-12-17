@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"embed"
@@ -15,6 +16,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -92,6 +94,8 @@ type ControlPlane struct {
 	notionAPIKey      string
 	notionDBID        string
 	notionBaseURL     string
+	agentAMD64Path    string
+	agentARM64Path    string
 }
 
 type authAttempt struct {
@@ -379,10 +383,12 @@ func main() {
 	}
 
 	cp := &ControlPlane{
-		store:        db,
-		issuer:       acme.NewDefaultIssuer(),
-		notionAPIKey: notionAPIKey,
-		notionDBID:   notionDBID,
+		agentAMD64Path: *agentAMD64,
+		agentARM64Path: *agentARM64,
+		store:          db,
+		issuer:         acme.NewDefaultIssuer(),
+		notionAPIKey:   notionAPIKey,
+		notionDBID:     notionDBID,
 	}
 
 	go startMetricsCollector(cp)
@@ -473,18 +479,35 @@ func main() {
 
 	handler := securityHeadersMiddleware(adminAuthMiddleware(cp, adminPass, trustProxy, mux))
 
+	httpSrv := &http.Server{
+		Addr:              *addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
 	go func() {
+		var serveErr error
 		if tlsCertPath != "" && tlsKeyPath != "" {
-			log.Fatal(http.ListenAndServeTLS(*addr, tlsCertPath, tlsKeyPath, handler))
+			serveErr = httpSrv.ListenAndServeTLS(tlsCertPath, tlsKeyPath)
+		} else {
+			serveErr = httpSrv.ListenAndServe()
 		}
-		log.Fatal(http.ListenAndServe(*addr, handler))
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			log.Fatal(serveErr)
+		}
 	}()
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 
 	<-stop
-	log.Println("[INFO] Shutting down Control Plane...")
+	log.Println("[INFO] Shutting down Control Plane gracefully...")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("[WARN] Graceful HTTP shutdown error: %v", err)
+	}
 }
 
 func (cp *ControlPlane) handleResources(w http.ResponseWriter, r *http.Request) {
@@ -533,6 +556,22 @@ func (cp *ControlPlane) handleServerInfo(w http.ResponseWriter, r *http.Request)
 	_ = json.NewEncoder(w).Encode(map[string]string{"server_url": serverURL})
 }
 
+func fileSHA256Hex(path string) string {
+	if strings.TrimSpace(path) == "" {
+		return ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 func (cp *ControlPlane) handleInstallScript(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -575,9 +614,36 @@ case "$ARCH" in
 esac
 
 DOWNLOAD_URL="{{.ServerURL}}/fleet-agent-linux-${AGENT_ARCH}"
+EXPECTED_SHA256=""
+if [ "$AGENT_ARCH" = "amd64" ]; then
+    EXPECTED_SHA256="{{.SHA256AMD64}}"
+elif [ "$AGENT_ARCH" = "arm64" ]; then
+    EXPECTED_SHA256="{{.SHA256ARM64}}"
+fi
 
+TMP_BIN="/tmp/fleet-agent.$$"
 echo "[+] Downloading fleet-agent (${AGENT_ARCH}) from ${DOWNLOAD_URL}..."
-curl -fsSL "$DOWNLOAD_URL" -o /usr/local/bin/fleet-agent
+curl -fsSL "$DOWNLOAD_URL" -o "$TMP_BIN"
+
+if [ -n "$EXPECTED_SHA256" ]; then
+    if command -v sha256sum >/dev/null 2>&1; then
+        ACTUAL_SHA256=$(sha256sum "$TMP_BIN" | awk '{print $1}')
+    elif command -v shasum >/dev/null 2>&1; then
+        ACTUAL_SHA256=$(shasum -a 256 "$TMP_BIN" | awk '{print $1}')
+    else
+        echo "[-] Neither sha256sum nor shasum found to verify binary checksum"
+        rm -f "$TMP_BIN"
+        exit 1
+    fi
+    if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+        echo "[-] Checksum mismatch! expected=${EXPECTED_SHA256} actual=${ACTUAL_SHA256}"
+        rm -f "$TMP_BIN"
+        exit 1
+    fi
+    echo "[+] Binary SHA-256 verified: ${ACTUAL_SHA256}"
+fi
+
+mv "$TMP_BIN" /usr/local/bin/fleet-agent
 chmod +x /usr/local/bin/fleet-agent
 
 mkdir -p /etc/systemd/system
@@ -614,8 +680,10 @@ echo "[+] Fleet Agent installation complete!"
 	}
 
 	data := map[string]string{
-		"ServerURL": serverURL,
-		"Token":     token,
+		"ServerURL":   serverURL,
+		"Token":       token,
+		"SHA256AMD64": fileSHA256Hex(cp.agentAMD64Path),
+		"SHA256ARM64": fileSHA256Hex(cp.agentARM64Path),
 	}
 
 	var buf bytes.Buffer
@@ -1892,7 +1960,12 @@ func (cp *ControlPlane) handleCreateStack(w http.ResponseWriter, r *http.Request
 		http.Error(w, "stack name is required", http.StatusBadRequest)
 		return
 	}
-	if running, err := cp.store.HasRunningComposeJobByName(req.Name); err == nil && running {
+	running, err := cp.store.HasRunningComposeJobByName(req.Name)
+	if err != nil {
+		http.Error(w, "failed to check running deployments: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if running {
 		http.Error(w, "a deployment for stack "+req.Name+" is already running", http.StatusConflict)
 		return
 	}
@@ -1919,6 +1992,11 @@ func (cp *ControlPlane) handleCreateStack(w http.ResponseWriter, r *http.Request
 
 	jobID, err := cp.store.CreateComposeDeployJob(id, req.Name, req.TargetTag, len(targets))
 	if err != nil {
+		_ = cp.store.DeleteComposeStack(id)
+		if strings.Contains(strings.ToLower(err.Error()), "unique") {
+			http.Error(w, "a deployment for stack "+req.Name+" is already running", http.StatusConflict)
+			return
+		}
 		http.Error(w, err.Error(), 500)
 		return
 	}
@@ -2003,8 +2081,14 @@ func (cp *ControlPlane) handleNodeKeepalive(w http.ResponseWriter, r *http.Reque
 	if req.Enabled {
 		if req.TargetCPUPercent <= 0 {
 			req.TargetCPUPercent = 20
-		} else if req.TargetCPUPercent > 95 {
-			req.TargetCPUPercent = 95
+		} else {
+			rounded := math.Round(req.TargetCPUPercent)
+			if rounded < 1 {
+				rounded = 1
+			} else if rounded > 95 {
+				rounded = 95
+			}
+			req.TargetCPUPercent = rounded
 		}
 	}
 

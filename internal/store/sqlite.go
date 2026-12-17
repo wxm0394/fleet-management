@@ -245,6 +245,9 @@ func NewSQLiteStore(dbPath string) (*Store, error) {
 		updated_at INTEGER NOT NULL
 	) WITHOUT ROWID;
 
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_compose_deploy_jobs_running_name ON compose_deploy_jobs(name) WHERE status = 'running';
+	CREATE INDEX IF NOT EXISTS idx_compose_deploy_jobs_stack_created ON compose_deploy_jobs(stack_id, created_at DESC);
+
 	CREATE TABLE IF NOT EXISTS free_resources (
 		id TEXT PRIMARY KEY NOT NULL,
 		name TEXT NOT NULL,
@@ -568,12 +571,15 @@ func (s *Store) GetNodeKeepalive(nodeID string) (bool, int, error) {
 }
 
 func (s *Store) UpdateNodeKeepalive(nodeID string, enabled bool, targetCPU int) error {
-	enabledInt := 0
+	var res sql.Result
+	var err error
 	if enabled {
-		enabledInt = 1
+		targetCPU = clampKeepaliveCPU(targetCPU)
+		res, err = s.db.Exec(`UPDATE nodes SET keepalive_enabled = 1, keepalive_cpu_percent = ? WHERE id = ?`, targetCPU, nodeID)
+	} else {
+		// Preserve previously configured target CPU percentage when disabling keepalive.
+		res, err = s.db.Exec(`UPDATE nodes SET keepalive_enabled = 0 WHERE id = ?`, nodeID)
 	}
-	targetCPU = clampKeepaliveCPU(targetCPU)
-	res, err := s.db.Exec(`UPDATE nodes SET keepalive_enabled = ?, keepalive_cpu_percent = ? WHERE id = ?`, enabledInt, targetCPU, nodeID)
 	if err != nil {
 		return err
 	}

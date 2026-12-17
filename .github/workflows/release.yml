@@ -23,6 +23,15 @@ jobs:
         with:
           go-version-file: 'go.mod'
 
+      - name: Check gofmt
+        run: |
+          UNFORMATTED=$(gofmt -l .)
+          if [ -n "$UNFORMATTED" ]; then
+            echo "Files not formatted with gofmt:"
+            echo "$UNFORMATTED"
+            exit 1
+          fi
+
       - name: Run go vet
         run: go vet ./...
 
@@ -91,10 +100,11 @@ jobs:
         with:
           path: release-artifacts
 
-      - name: Organize Release Files
+      - name: Organize Release Files & Checksums
         run: |
           mkdir -p release-files
           find release-artifacts -type f -exec cp {} release-files/ \;
+          (cd release-files && sha256sum fleet-* > SHA256SUMS)
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

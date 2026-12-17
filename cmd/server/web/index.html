@@ -1285,17 +1285,25 @@
                     const pollJob = async () => {
                         for (let attempt = 0; attempt < 400; attempt++) {
                             await new Promise(r => setTimeout(r, 1500));
-                            const jRes = await apiFetch(`/api/v1/stacks/jobs/${encodeURIComponent(data.job_id)}`);
-                            if (!jRes || !jRes.ok) break;
-                            const job = await jRes.json();
-                            if (job.status === 'running') {
-                                if (statusEl) statusEl.textContent = `Deploying... (${job.completed_nodes || 0} / ${job.total_nodes || 0} nodes)`;
-                                continue;
+                            try {
+                                const jRes = await apiFetch(`/api/v1/stacks/jobs/${encodeURIComponent(data.job_id)}`);
+                                if (!jRes || !jRes.ok) {
+                                    if (statusEl) statusEl.textContent = `Unable to fetch deployment progress (HTTP ${jRes ? jRes.status : 'network error'}); refresh to check latest status.`;
+                                    return;
+                                }
+                                const job = await jRes.json();
+                                if (job.status === 'running') {
+                                    if (statusEl) statusEl.textContent = `Deploying... (${job.completed_nodes || 0} / ${job.total_nodes || 0} nodes)`;
+                                    continue;
+                                }
+                                const errSuffix = (job.errors && job.errors.length) ? ` · Errors: ${job.errors.join('; ')}` : '';
+                                if (statusEl) statusEl.textContent = `Status: ${job.status} (${(job.deployed_nodes || []).length}/${job.total_nodes || 0} node(s))${errSuffix}`;
+                                fetchComposeStacks();
+                                return;
+                            } catch (err) {
+                                if (statusEl) statusEl.textContent = 'Unable to fetch deployment progress (network error); refresh to check latest status.';
+                                return;
                             }
-                            const errSuffix = (job.errors && job.errors.length) ? ` · Errors: ${job.errors.join('; ')}` : '';
-                            if (statusEl) statusEl.textContent = `Status: ${job.status} (${(job.deployed_nodes || []).length}/${job.total_nodes || 0} node(s))${errSuffix}`;
-                            fetchComposeStacks();
-                            return;
                         }
                         if (statusEl) statusEl.textContent = 'Deployment is still running in the background; refresh the stack list to check latest status.';
                         fetchComposeStacks();
