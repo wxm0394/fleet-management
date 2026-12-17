@@ -516,7 +516,7 @@ func TestAgentCaddyExcludesLoopback443AndHandlesNullRoutesAndPreDeletesFleetSrv(
 			"http": map[string]any{
 				"servers": map[string]any{
 					"srv_local": map[string]any{
-						"listen": []any{"127.0.0.1:443", "[::1]:443"},
+						"listen": []any{"127.0.0.1:443", "[::1]:443", "tcp/127.0.0.1:443"},
 						"routes": []any{},
 					},
 				},

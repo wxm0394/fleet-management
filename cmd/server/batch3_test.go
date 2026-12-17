@@ -122,6 +122,18 @@ func TestBatch3AsyncComposeJobPollingAndConcurrentDispatch(t *testing.T) {
 		t.Fatalf("unexpected 202 response: %+v", createRes)
 	}
 
+	// Concurrent deploy of the same stack name while running must return 409 Conflict
+	dupReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/stacks", strings.NewReader(body))
+	dupReq.Header.Set("X-Admin-Key", adminPass)
+	dupResp, err := http.DefaultClient.Do(dupReq)
+	if err != nil {
+		t.Fatalf("duplicate POST /api/v1/stacks failed: %v", err)
+	}
+	dupResp.Body.Close()
+	if dupResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for concurrent same-name stack deploy, got %d", dupResp.StatusCode)
+	}
+
 	// Poll job until finished
 	var job store.ComposeDeployJobRecord
 	for i := 0; i < 60; i++ {
@@ -198,7 +210,7 @@ func TestBatch3KeepalivePersistenceAndReconnectReplay(t *testing.T) {
 	}
 
 	// Enable Keepalive with 35% CPU
-	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/nodes/"+nodeID+"/keepalive", strings.NewReader(`{"enabled":true,"target_cpu_percent":35}`))
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/nodes/"+nodeID+"/keepalive", strings.NewReader(`{"enabled":true,"target_cpu_percent":500}`))
 	req.Header.Set("X-Admin-Key", adminPass)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
@@ -216,7 +228,7 @@ func TestBatch3KeepalivePersistenceAndReconnectReplay(t *testing.T) {
 	var nodes []store.NodeRecord
 	_ = json.NewDecoder(listResp.Body).Decode(&nodes)
 	listResp.Body.Close()
-	if len(nodes) != 1 || !nodes[0].KeepaliveEnabled || nodes[0].KeepaliveCPUPercent != 35 {
+	if len(nodes) != 1 || !nodes[0].KeepaliveEnabled || nodes[0].KeepaliveCPUPercent != 95 {
 		t.Fatalf("expected persisted keepalive (true, 35) in GET /api/v1/nodes, got %+v", nodes)
 	}
 
@@ -239,7 +251,7 @@ func TestBatch3KeepalivePersistenceAndReconnectReplay(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(received) < 2 || !received[1].Enabled || received[1].TargetCPUPercent != 35 {
+	if len(received) < 2 || !received[1].Enabled || received[1].TargetCPUPercent != 95 {
 		t.Fatalf("expected Keepalive config replayed on reconnect, got %+v", received)
 	}
 }
