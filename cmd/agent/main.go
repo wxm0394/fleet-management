@@ -405,7 +405,11 @@ func isNullOrEmptyJSON(body []byte) bool {
 }
 
 func isLoopbackListenAddr(addr string) bool {
-	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	cleaned := strings.TrimSpace(addr)
+	if idx := strings.Index(cleaned, "/"); idx != -1 {
+		cleaned = cleaned[idx+1:]
+	}
+	host, _, err := net.SplitHostPort(cleaned)
 	if err != nil {
 		return false
 	}
