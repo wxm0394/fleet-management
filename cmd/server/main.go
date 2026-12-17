@@ -85,7 +85,8 @@ type ControlPlane struct {
 	metricsCache     sync.Map // key: nodeID (string), value: protocol.NodeMetrics
 	lastHistoryWrite sync.Map // key: nodeID (string), value: int64 (unix timestamp)
 	lastOnlineState  sync.Map // key: nodeID (string), value: bool
-	lastCaddySync    sync.Map // key: nodeID (string), value: int64 (unix timestamp)
+	lastCaddySync     sync.Map // key: nodeID (string), value: int64 (unix timestamp)
+	caddySyncInFlight sync.Map // key: nodeID (string), value: bool
 	authAttempts     sync.Map // key: client IP (string), value: *authAttempt
 	ptyTickets       sync.Map // key: ticket (string), value: ptyTicket
 	notionAPIKey     string
@@ -467,6 +468,7 @@ func main() {
 	mux.HandleFunc("PUT /api/v1/nodes/{id}/tags", cp.handleNodeTags)
 	mux.HandleFunc("GET /api/v1/stacks", cp.handleListStacks)
 	mux.HandleFunc("POST /api/v1/stacks", cp.handleCreateStack)
+	mux.HandleFunc("GET /api/v1/stacks/jobs/{id}", cp.handleGetComposeJob)
 	mux.HandleFunc("POST /api/v1/nodes/{id}/keepalive", cp.handleNodeKeepalive)
 
 	handler := securityHeadersMiddleware(adminAuthMiddleware(cp, adminPass, trustProxy, mux))
@@ -1218,10 +1220,11 @@ func (cp *ControlPlane) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	cp.lastOnlineState.Store(nodeID, true)
 	log.Printf("[+] Tunnel connected (reversed): %s", nodeID)
 
-	// Immediately collect first metrics snapshot & re-sync Caddy routes on connect
+	// Immediately collect first metrics snapshot, re-sync Caddy routes & restore persisted Keepalive on connect
 	go func() {
 		_, _ = cp.pollSingleNodeMetrics(nodeID)
 		_ = cp.syncCaddyToNode(nodeID)
+		cp.syncKeepaliveToNode(nodeID)
 	}()
 
 	<-session.CloseChan()
@@ -1384,6 +1387,8 @@ func (cp *ControlPlane) syncCaddyToNode(nodeID string) error {
 		DryRun:       false,
 	}
 	payloadJSON, _ := json.Marshal(payload)
+	// Record sync attempt timestamp on both success and failure so failing nodes back off to the 5m interval.
+	cp.lastCaddySync.Store(nodeID, time.Now().Unix())
 	resp, err := client.Post("http://agent/rpc/caddy/sync", "application/json", bytes.NewReader(payloadJSON))
 	if err != nil {
 		_ = cp.store.UpdateProxyRouteSyncStatusByNode(nodeID, "degraded")
@@ -1394,7 +1399,6 @@ func (cp *ControlPlane) syncCaddyToNode(nodeID string) error {
 	var syncRes protocol.CaddySyncResponse
 	_ = json.NewDecoder(resp.Body).Decode(&syncRes)
 	if syncRes.Success {
-		cp.lastCaddySync.Store(nodeID, time.Now().Unix())
 		_ = cp.store.UpdateProxyRouteSyncStatusByNode(nodeID, "synced")
 	} else {
 		_ = cp.store.UpdateProxyRouteSyncStatusByNode(nodeID, "degraded")
@@ -1453,6 +1457,8 @@ func (cp *ControlPlane) handleDeleteNode(w http.ResponseWriter, r *http.Request)
 	cp.agentClients.Delete(nodeID)
 	cp.metricsCache.Delete(nodeID)
 	cp.lastHistoryWrite.Delete(nodeID)
+	cp.lastCaddySync.Delete(nodeID)
+	cp.lastOnlineState.Delete(nodeID)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]string{"deleted": nodeID})
 }
@@ -1803,47 +1809,63 @@ func nodeMatchesTargetTag(node store.NodeRecord, targetTag string) bool {
 	return false
 }
 
-func (cp *ControlPlane) dispatchComposeStack(stackID, name, targetTag, yamlContent string) (string, []string, []string) {
-	nodes, err := cp.store.ListNodes()
-	if err != nil {
-		return "pending", nil, []string{err.Error()}
-	}
-
-	var deployedNodes []string
-	var deployErrors []string
-
+func (cp *ControlPlane) runComposeDeployJob(jobID, stackID, name, yamlContent string, targets []store.NodeRecord) {
 	payload, _ := json.Marshal(protocol.ComposeDeployRequest{
 		Name:        name,
 		YAMLContent: yamlContent,
 	})
 
-	for _, n := range nodes {
-		if !nodeMatchesTargetTag(n, targetTag) {
-			continue
-		}
-		client, err := cp.newAgentClientWithTimeout(n.ID, 10*time.Minute)
-		if err != nil {
-			continue
-		}
-		resp, err := client.Post("http://agent/rpc/compose/deploy", "application/json", bytes.NewReader(payload))
-		if err != nil {
-			deployErrors = append(deployErrors, fmt.Sprintf("%s: %v", n.Hostname, err))
-			continue
-		}
-		var deployRes protocol.ComposeDeployResponse
-		_ = json.NewDecoder(resp.Body).Decode(&deployRes)
-		resp.Body.Close()
+	var mu sync.Mutex
+	var deployedNodes []string
+	var deployErrors []string
+	completed := 0
 
-		if deployRes.Success {
-			deployedNodes = append(deployedNodes, n.ID)
-		} else {
-			errMsg := deployRes.Error
-			if errMsg == "" {
-				errMsg = deployRes.Output
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for _, node := range targets {
+		wg.Add(1)
+		go func(n store.NodeRecord) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			var errStr string
+			var okNode bool
+			client, err := cp.newAgentClientWithTimeout(n.ID, 10*time.Minute)
+			if err != nil {
+				errStr = fmt.Sprintf("%s: node offline (%v)", n.Hostname, err)
+			} else {
+				resp, err := client.Post("http://agent/rpc/compose/deploy", "application/json", bytes.NewReader(payload))
+				if err != nil {
+					errStr = fmt.Sprintf("%s: %v", n.Hostname, err)
+				} else {
+					var deployRes protocol.ComposeDeployResponse
+					_ = json.NewDecoder(resp.Body).Decode(&deployRes)
+					resp.Body.Close()
+					if deployRes.Success {
+						okNode = true
+					} else {
+						errMsg := deployRes.Error
+						if errMsg == "" {
+							errMsg = deployRes.Output
+						}
+						errStr = fmt.Sprintf("%s: %s", n.Hostname, errMsg)
+					}
+				}
 			}
-			deployErrors = append(deployErrors, fmt.Sprintf("%s: %s", n.Hostname, errMsg))
-		}
+
+			mu.Lock()
+			completed++
+			if okNode {
+				deployedNodes = append(deployedNodes, n.ID)
+			} else if errStr != "" {
+				deployErrors = append(deployErrors, errStr)
+			}
+			_ = cp.store.UpdateComposeDeployJob(jobID, "running", completed, deployedNodes, deployErrors)
+			mu.Unlock()
+		}(node)
 	}
+	wg.Wait()
 
 	status := "pending"
 	if len(deployedNodes) > 0 && len(deployErrors) == 0 {
@@ -1851,8 +1873,8 @@ func (cp *ControlPlane) dispatchComposeStack(stackID, name, targetTag, yamlConte
 	} else if len(deployErrors) > 0 {
 		status = "failed"
 	}
+	_ = cp.store.UpdateComposeDeployJob(jobID, status, completed, deployedNodes, deployErrors)
 	_ = cp.store.UpdateComposeStackStatus(stackID, status)
-	return status, deployedNodes, deployErrors
 }
 
 func (cp *ControlPlane) handleCreateStack(w http.ResponseWriter, r *http.Request) {
@@ -1870,14 +1892,96 @@ func (cp *ControlPlane) handleCreateStack(w http.ResponseWriter, r *http.Request
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	status, deployedNodes, deployErrors := cp.dispatchComposeStack(id, req.Name, req.TargetTag, req.YAMLContent)
+
+	nodes, err := cp.store.ListNodes()
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	var targets []store.NodeRecord
+	for _, n := range nodes {
+		if !nodeMatchesTargetTag(n, req.TargetTag) {
+			continue
+		}
+		if s, ok := cp.sessions.Load(n.ID); ok && !s.(*yamux.Session).IsClosed() {
+			targets = append(targets, n)
+		}
+	}
+
+	jobID, err := cp.store.CreateComposeDeployJob(id, req.Name, req.TargetTag, len(targets))
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+
+	if len(targets) == 0 {
+		_ = cp.store.UpdateComposeDeployJob(jobID, "pending", 0, nil, nil)
+		_ = cp.store.UpdateComposeStackStatus(id, "pending")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":             id,
+			"job_id":         jobID,
+			"status":         "pending",
+			"total_nodes":    0,
+			"deployed_nodes": []string{},
+			"errors":         []string{},
+		})
+		return
+	}
+
+	_ = cp.store.UpdateComposeStackStatus(id, "deploying")
+	go cp.runComposeDeployJob(jobID, id, req.Name, req.YAMLContent, targets)
+
 	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusAccepted)
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"id":             id,
-		"status":         status,
-		"deployed_nodes": deployedNodes,
-		"errors":         deployErrors,
+		"job_id":         jobID,
+		"status":         "running",
+		"total_nodes":    len(targets),
+		"deployed_nodes": []string{},
+		"errors":         []string{},
 	})
+}
+
+func (cp *ControlPlane) handleGetComposeJob(w http.ResponseWriter, r *http.Request) {
+	jobID := r.PathValue("id")
+	job, err := cp.store.GetComposeDeployJob(jobID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "compose deploy job not found", http.StatusNotFound)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(job)
+}
+
+func (cp *ControlPlane) syncKeepaliveToNode(nodeID string) {
+	enabled, cpuPct, err := cp.store.GetNodeKeepalive(nodeID)
+	if err != nil || !enabled {
+		return
+	}
+	client, err := cp.newAgentClient(nodeID)
+	if err != nil {
+		return
+	}
+	payload, _ := json.Marshal(protocol.KeepaliveConfigRequest{
+		Enabled:          true,
+		TargetCPUPercent: float64(cpuPct),
+	})
+	resp, err := client.Post("http://agent/rpc/keepalive/config", "application/json", bytes.NewReader(payload))
+	if err != nil {
+		log.Printf("[!] Failed to replay keepalive config to node %s: %v", nodeID, err)
+		return
+	}
+	resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		log.Printf("[+] Replayed persisted Keepalive config to node %s (target_cpu=%d%%)", nodeID, cpuPct)
+	}
 }
 
 func (cp *ControlPlane) handleNodeKeepalive(w http.ResponseWriter, r *http.Request) {
@@ -1909,6 +2013,12 @@ func (cp *ControlPlane) handleNodeKeepalive(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if err := cp.store.UpdateNodeKeepalive(nodeID, req.Enabled, int(req.TargetCPUPercent)); err != nil {
+			log.Printf("[WARN] Failed to persist keepalive state for node %s: %v", nodeID, err)
+		}
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(resp.StatusCode)
@@ -2012,19 +2122,28 @@ func (cp *ControlPlane) handleFailoverCheck() {
 			continue
 		}
 
-		// Node is online: if it just recovered, re-sync Caddy routes immediately
+		// Node is online: trigger non-blocking async Caddy sync on recovery or every 5m reconciliation
+		triggerAsyncCaddySync := func(targetID string) {
+			if _, loaded := cp.caddySyncInFlight.LoadOrStore(targetID, true); loaded {
+				return
+			}
+			go func() {
+				defer cp.caddySyncInFlight.Delete(targetID)
+				_ = cp.syncCaddyToNode(targetID)
+			}()
+		}
+
 		if hadPrev && !prevVal.(bool) {
 			log.Printf("[+] Node %s (%s) recovered online, re-syncing Caddy routes", node.ID, node.Hostname)
-			_ = cp.syncCaddyToNode(node.ID)
+			triggerAsyncCaddySync(node.ID)
 			continue
 		}
 
-		// Periodic Caddy reconciliation (every 5m) so routes survive manual `caddy reload` on the host
 		if nodesWithRoutes[node.ID] {
 			lastSync, _ := cp.lastCaddySync.Load(node.ID)
 			lastTS, _ := lastSync.(int64)
 			if now-lastTS >= 300 {
-				_ = cp.syncCaddyToNode(node.ID)
+				triggerAsyncCaddySync(node.ID)
 			}
 		}
 	}

@@ -8,6 +8,7 @@ import (
 	"flag"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -403,7 +404,25 @@ func isNullOrEmptyJSON(body []byte) bool {
 	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
 }
 
-func serverListensOnPort(srv map[string]interface{}, port string) bool {
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+func serverListensOnPort(srv map[string]interface{}, port string, excludeLoopback bool) bool {
 	rawListen, ok := srv["listen"]
 	if !ok {
 		return false
@@ -417,6 +436,9 @@ func serverListensOnPort(srv map[string]interface{}, port string) bool {
 		addr, _ := item.(string)
 		addr = strings.TrimSpace(addr)
 		if addr == suffix || strings.HasSuffix(addr, suffix) {
+			if excludeLoopback && isLoopbackListenAddr(addr) {
+				continue
+			}
 			return true
 		}
 	}
@@ -545,10 +567,10 @@ func handleCaddySync(w http.ResponseWriter, r *http.Request) {
 	port80Occupied := false
 	for _, name := range otherNames {
 		srv := existingServers[name]
-		if serverListensOnPort(srv, "80") {
+		if serverListensOnPort(srv, "80", true) {
 			port80Occupied = true
 		}
-		if sharedServerName == "" && serverListensOnPort(srv, "443") {
+		if sharedServerName == "" && serverListensOnPort(srv, "443", true) {
 			sharedServerName = name
 		}
 	}
@@ -590,6 +612,10 @@ func handleCaddySync(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if sharedServerName != "" {
+		// Remove stale standalone fleet_srv BEFORE writing to sharedServerName so duplicate @id cannot collide.
+		if existingServers != nil && existingServers["fleet_srv"] != nil {
+			_, _, _ = caddyAdminRequest(client, http.MethodDelete, "/config/apps/http/servers/fleet_srv", nil)
+		}
 		// Prepend host-matched fleet routes before existing routes so catch-all routes cannot shadow them.
 		srv := existingServers[sharedServerName]
 		mergedRoutes := make([]interface{}, 0, len(fleetRoutes))
@@ -610,7 +636,7 @@ func handleCaddySync(w http.ResponseWriter, r *http.Request) {
 
 		if len(fleetRoutes) > 0 || hadFleetRoutes {
 			method := http.MethodPut
-			if hasRoutesKey && rawRoutes != nil {
+			if hasRoutesKey {
 				method = http.MethodPatch
 			}
 			st, body, err := caddyAdminRequest(client, method, "/config/apps/http/servers/"+sharedServerName+"/routes", mergedRoutes)
@@ -626,10 +652,6 @@ func handleCaddySync(w http.ResponseWriter, r *http.Request) {
 				})
 				return
 			}
-		}
-		// Ensure stale standalone fleet_srv is removed if it existed previously.
-		if existingServers != nil && existingServers["fleet_srv"] != nil {
-			_, _, _ = caddyAdminRequest(client, http.MethodDelete, "/config/apps/http/servers/fleet_srv", nil)
 		}
 	} else if len(fleetRoutes) > 0 {
 		listen := []string{":443", ":80"}
