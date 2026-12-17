@@ -509,7 +509,7 @@ func main() {
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("[WARN] Graceful HTTP shutdown error: %v", err)
 	}
-	if err := st.Close(); err != nil {
+	if err := db.Close(); err != nil {
 		log.Printf("[WARN] SQLite close error: %v", err)
 	}
 }
