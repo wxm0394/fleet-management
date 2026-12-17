@@ -521,6 +521,70 @@
         </div>
     </div>
 
+    <!-- Deep Telemetry Modal -->
+    <div id="telemetry-modal" class="hidden fixed inset-0 bg-black/80 flex items-center justify-center p-4 z-50">
+        <div class="bg-gray-900 border border-gray-700 rounded-xl w-full max-w-6xl max-h-[90vh] flex flex-col overflow-hidden shadow-2xl">
+            <div class="flex items-center justify-between px-6 py-4 bg-gray-800 border-b border-gray-700">
+                <div>
+                    <h2 id="telemetry-title" class="text-lg font-bold text-white">Deep Telemetry</h2>
+                    <div id="telemetry-meta" class="text-xs text-gray-400 mt-0.5">Loading...</div>
+                </div>
+                <div class="flex items-center gap-3">
+                    <button id="telemetry-refresh-btn" class="bg-cyan-700 hover:bg-cyan-600 text-white px-3 py-1 rounded text-xs font-medium">Refresh</button>
+                    <button onclick="closeAllModals()" class="text-gray-400 hover:text-white text-xl leading-none">&times;</button>
+                </div>
+            </div>
+            <div class="p-6 overflow-y-auto space-y-6 text-xs">
+                <div id="telemetry-notes" class="hidden bg-amber-950/60 border border-amber-700/60 text-amber-200 rounded p-3"></div>
+
+                <!-- ZFS & S.M.A.R.T. -->
+                <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                    <div class="bg-gray-800/60 border border-gray-700 rounded-lg p-4">
+                        <h3 class="text-sm font-semibold text-cyan-300 uppercase tracking-wider mb-2">S.M.A.R.T. Disks</h3>
+                        <div id="telemetry-disks" class="space-y-2 text-gray-300"></div>
+                    </div>
+                    <div class="bg-gray-800/60 border border-gray-700 rounded-lg p-4">
+                        <h3 class="text-sm font-semibold text-emerald-300 uppercase tracking-wider mb-2">ZFS Pools</h3>
+                        <div id="telemetry-zfs" class="space-y-2 text-gray-300"></div>
+                    </div>
+                </div>
+
+                <!-- Docker Containers -->
+                <div class="bg-gray-800/60 border border-gray-700 rounded-lg p-4">
+                    <h3 class="text-sm font-semibold text-blue-300 uppercase tracking-wider mb-2">Docker Containers</h3>
+                    <div class="overflow-x-auto">
+                        <table class="w-full text-left text-gray-300">
+                            <thead class="text-gray-400 border-b border-gray-700">
+                                <tr><th class="py-1.5 pr-3">Name</th><th class="py-1.5 pr-3">Image</th><th class="py-1.5 pr-3">State</th><th class="py-1.5 pr-3">CPU%</th><th class="py-1.5 pr-3">Memory</th><th class="py-1.5">Net I/O</th></tr>
+                            </thead>
+                            <tbody id="telemetry-containers" class="divide-y divide-gray-800"></tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <!-- Systemd Services -->
+                <div class="bg-gray-800/60 border border-gray-700 rounded-lg p-4">
+                    <h3 class="text-sm font-semibold text-purple-300 uppercase tracking-wider mb-2">Systemd Services</h3>
+                    <div class="overflow-x-auto">
+                        <table class="w-full text-left text-gray-300">
+                            <thead class="text-gray-400 border-b border-gray-700">
+                                <tr><th class="py-1.5 pr-3">Unit</th><th class="py-1.5 pr-3">Active</th><th class="py-1.5 pr-3">Sub</th><th class="py-1.5 pr-3">Description</th><th class="py-1.5">Logs</th></tr>
+                            </thead>
+                            <tbody id="telemetry-services" class="divide-y divide-gray-800"></tbody>
+                        </table>
+                    </div>
+                    <div id="telemetry-logs-panel" class="hidden mt-4">
+                        <div class="flex items-center justify-between mb-1">
+                            <span id="telemetry-logs-title" class="font-mono text-purple-300"></span>
+                            <button onclick="document.getElementById('telemetry-logs-panel').classList.add('hidden')" class="text-gray-400 hover:text-white">Hide</button>
+                        </div>
+                        <pre id="telemetry-logs-pre" class="bg-black/80 border border-gray-700 rounded p-3 text-[11px] font-mono text-gray-200 overflow-x-auto max-h-64 whitespace-pre-wrap"></pre>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <script>
         // Admin Key storage and fetch wrapper
         let adminKey = sessionStorage.getItem('adminKey');
@@ -595,7 +659,8 @@
             'pve-modal',
             'stacks-modal',
             'free-resources-modal',
-            'alerts-modal'
+            'alerts-modal',
+            'telemetry-modal'
         ];
 
         function activateNodesTabStyle() {
@@ -968,7 +1033,10 @@
                             ${tagsHTML}
                         </div>
                     </div>
-                    <button type="button" class="bg-purple-600 hover:bg-purple-700 text-white font-bold py-1.5 px-3 rounded text-sm w-full" data-node-action="open-terminal" data-node-id="${escapeHTML(node.id)}">WebSSH Terminal</button>
+                    <div class="grid grid-cols-2 gap-1.5">
+                        <button type="button" class="bg-purple-600 hover:bg-purple-700 text-white font-bold py-1.5 px-2 rounded text-sm" data-node-action="open-terminal" data-node-id="${escapeHTML(node.id)}">WebSSH</button>
+                        <button type="button" class="bg-cyan-700 hover:bg-cyan-600 text-white font-bold py-1.5 px-2 rounded text-sm" data-node-action="open-telemetry" data-node-id="${escapeHTML(node.id)}">Telemetry</button>
+                    </div>
                     <div class="grid grid-cols-3 gap-1.5 mt-1.5">
                         <button type="button" class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-1.5 px-2 rounded text-xs" data-node-action="edit-tags" data-node-id="${escapeHTML(node.id)}">Tags</button>
                         <button type="button" class="${keepaliveEnabledNodes.has(node.id) ? 'bg-amber-600 hover:bg-amber-700' : 'bg-gray-700 hover:bg-gray-600'} text-white font-bold py-1.5 px-2 rounded text-xs" data-node-action="toggle-keepalive" data-node-id="${escapeHTML(node.id)}">${keepaliveEnabledNodes.has(node.id) ? 'Keepalive ON' : 'Keepalive'}</button>
@@ -1635,6 +1703,8 @@
                 navigator.clipboard?.writeText(nodeId);
             } else if (action === 'open-terminal') {
                 openTerminal(nodeId);
+            } else if (action === 'open-telemetry') {
+                openTelemetry(nodeId, false);
             } else if (action === 'edit-tags') {
                 const node = cachedNodes.find(n => n.id === nodeId);
                 editNodeTags(nodeId, node ? (node.tags || []) : []);
@@ -1831,6 +1901,142 @@
             if (delBtn && confirm('Delete this alert rule?')) {
                 await apiFetch(`/api/v1/alerts/rules/${encodeURIComponent(delBtn.dataset.delRule)}`, { method: 'DELETE' });
                 fetchAlertsAndAudit();
+            }
+        });
+
+
+        let activeTelemetryNodeId = null;
+
+        function formatBytesGB(bytes) {
+            if (!bytes || bytes <= 0) return '0 GB';
+            return (bytes / (1024 * 1024 * 1024)).toFixed(1) + ' GB';
+        }
+
+        async function openTelemetry(nodeId, forceRefresh) {
+            activeTelemetryNodeId = nodeId;
+            const node = cachedNodes.find(n => n.id === nodeId);
+            document.getElementById('telemetry-title').textContent = 'Deep Telemetry — ' + (node ? node.hostname : nodeId);
+            document.getElementById('telemetry-meta').textContent = 'Collecting telemetry from agent...';
+            document.getElementById('telemetry-logs-panel')?.classList.add('hidden');
+            document.getElementById('telemetry-modal')?.classList.remove('hidden');
+
+            try {
+                const url = `/api/v1/nodes/${encodeURIComponent(nodeId)}/telemetry` + (forceRefresh ? '?refresh=1' : '');
+                const res = await apiFetch(url);
+                if (!res.ok) {
+                    document.getElementById('telemetry-meta').textContent = 'Error: ' + await res.text();
+                    return;
+                }
+                const data = await res.json();
+                renderTelemetry(data);
+            } catch (err) {
+                document.getElementById('telemetry-meta').textContent = 'Request failed: ' + err.message;
+            }
+        }
+
+        function renderTelemetry(t) {
+            const parts = [];
+            if (t.virtualization) parts.push('Virt: ' + t.virtualization);
+            if (t.cgroup_cpu_limit_cores > 0) parts.push('Cgroup CPU: ' + Number(t.cgroup_cpu_limit_cores).toFixed(2) + ' cores');
+            if (t.cgroup_mem_limit_mb > 0) parts.push('Cgroup Mem: ' + t.cgroup_mem_used_mb + '/' + t.cgroup_mem_limit_mb + ' MB');
+            if (t.collected_at) parts.push('Collected: ' + new Date(t.collected_at * 1000).toLocaleTimeString());
+            document.getElementById('telemetry-meta').textContent = parts.join(' • ') || 'Ready';
+
+            const notesEl = document.getElementById('telemetry-notes');
+            if (t.notes && t.notes.length > 0) {
+                notesEl.textContent = t.notes.join(' | ');
+                notesEl.classList.remove('hidden');
+            } else {
+                notesEl.classList.add('hidden');
+            }
+
+            const disksEl = document.getElementById('telemetry-disks');
+            if (!t.disks || t.disks.length === 0) {
+                disksEl.innerHTML = '<div class="text-gray-500">No S.M.A.R.T. disks detected (or smartctl not installed).</div>';
+            } else {
+                disksEl.innerHTML = t.disks.map(d => `
+                    <div class="bg-gray-900/70 border border-gray-700 rounded p-2.5 flex items-center justify-between">
+                        <div>
+                            <div class="font-mono text-white">${escapeHTML(d.device)} <span class="text-gray-400">${escapeHTML(d.model || '')}</span></div>
+                            <div class="text-gray-400 mt-0.5">Temp: ${d.temp_c ? d.temp_c + '°C' : '-'} • Wear: ${d.wear_percent ? d.wear_percent + '%' : '0%'} • POH: ${d.power_on_hours || 0}h</div>
+                        </div>
+                        <span class="px-2 py-0.5 rounded font-semibold ${d.healthy ? 'bg-emerald-900 text-emerald-200' : 'bg-red-900 text-red-200'}">${escapeHTML(d.health_status || 'unknown')}</span>
+                    </div>
+                `).join('');
+            }
+
+            const zfsEl = document.getElementById('telemetry-zfs');
+            if (!t.zfs_pools || t.zfs_pools.length === 0) {
+                zfsEl.innerHTML = '<div class="text-gray-500">No ZFS pools detected.</div>';
+            } else {
+                zfsEl.innerHTML = t.zfs_pools.map(p => `
+                    <div class="bg-gray-900/70 border border-gray-700 rounded p-2.5">
+                        <div class="flex items-center justify-between">
+                            <span class="font-mono text-white font-semibold">${escapeHTML(p.name)}</span>
+                            <span class="px-2 py-0.5 rounded font-semibold ${p.health === 'ONLINE' ? 'bg-emerald-900 text-emerald-200' : 'bg-red-900 text-red-200'}">${escapeHTML(p.health)}</span>
+                        </div>
+                        <div class="text-gray-400 mt-1">${formatBytesGB(p.alloc_bytes)} / ${formatBytesGB(p.size_bytes)} (${Number(p.capacity_pct)}%) • Frag: ${escapeHTML(p.fragmentation || '-')}</div>
+                        ${p.scan_status ? `<div class="text-gray-500 mt-0.5 truncate">${escapeHTML(p.scan_status)}</div>` : ''}
+                    </div>
+                `).join('');
+            }
+
+            const cBody = document.getElementById('telemetry-containers');
+            if (!t.containers || t.containers.length === 0) {
+                cBody.innerHTML = '<tr><td colspan="6" class="py-2 text-gray-500">No Docker containers detected.</td></tr>';
+            } else {
+                cBody.innerHTML = t.containers.map(c => `
+                    <tr>
+                        <td class="py-1.5 pr-3 font-mono text-white">${escapeHTML(c.name)}</td>
+                        <td class="py-1.5 pr-3 text-gray-400">${escapeHTML(c.image)}</td>
+                        <td class="py-1.5 pr-3"><span class="${c.state === 'running' ? 'text-emerald-400' : 'text-amber-400'}">${escapeHTML(c.status || c.state)}</span></td>
+                        <td class="py-1.5 pr-3 font-mono">${Number(c.cpu_percent || 0).toFixed(1)}%</td>
+                        <td class="py-1.5 pr-3 font-mono">${escapeHTML(c.mem_usage || '-')}</td>
+                        <td class="py-1.5 font-mono">${escapeHTML(c.net_io || '-')}</td>
+                    </tr>
+                `).join('');
+            }
+
+            const sBody = document.getElementById('telemetry-services');
+            if (!t.services || t.services.length === 0) {
+                sBody.innerHTML = '<tr><td colspan="5" class="py-2 text-gray-500">No systemd services detected.</td></tr>';
+            } else {
+                sBody.innerHTML = t.services.map(s => `
+                    <tr>
+                        <td class="py-1.5 pr-3 font-mono text-white">${escapeHTML(s.name)}</td>
+                        <td class="py-1.5 pr-3"><span class="${s.active_state === 'failed' ? 'text-red-400 font-bold' : (s.active_state === 'active' ? 'text-emerald-400' : 'text-gray-400')}">${escapeHTML(s.active_state)}</span></td>
+                        <td class="py-1.5 pr-3 text-gray-400">${escapeHTML(s.sub_state)}</td>
+                        <td class="py-1.5 pr-3 text-gray-400">${escapeHTML(s.description || '')}</td>
+                        <td class="py-1.5"><button data-service-logs="${escapeHTML(s.name)}" class="text-purple-400 hover:underline">Logs</button></td>
+                    </tr>
+                `).join('');
+            }
+        }
+
+        document.getElementById('telemetry-refresh-btn')?.addEventListener('click', () => {
+            if (activeTelemetryNodeId) openTelemetry(activeTelemetryNodeId, true);
+        });
+
+        document.getElementById('telemetry-services')?.addEventListener('click', async (e) => {
+            const btn = e.target.closest('[data-service-logs]');
+            if (!btn || !activeTelemetryNodeId) return;
+            const unit = btn.dataset.serviceLogs;
+            const panel = document.getElementById('telemetry-logs-panel');
+            const title = document.getElementById('telemetry-logs-title');
+            const pre = document.getElementById('telemetry-logs-pre');
+            title.textContent = 'journalctl -u ' + unit;
+            pre.textContent = 'Loading logs...';
+            panel.classList.remove('hidden');
+            try {
+                const res = await apiFetch(`/api/v1/nodes/${encodeURIComponent(activeTelemetryNodeId)}/service-logs?unit=${encodeURIComponent(unit)}&lines=80`);
+                if (!res.ok) {
+                    pre.textContent = 'Failed: ' + await res.text();
+                    return;
+                }
+                const data = await res.json();
+                pre.textContent = data.logs || data.error || '(empty)';
+            } catch (err) {
+                pre.textContent = 'Error: ' + err.message;
             }
         });
 
