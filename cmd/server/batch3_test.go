@@ -1,6 +1,7 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -382,7 +383,66 @@ func TestBatch4AtomicRunningJobIndexAndInstallScriptChecksum(t *testing.T) {
 	}
 	expectedHash := fileSHA256Hex(binPath)
 	body := rec.Body.String()
-	if expectedHash == "" || !strings.Contains(body, expectedHash) || !strings.Contains(body, "mktemp") || !strings.Contains(body, "systemctl restart fleet-agent") {
+	if expectedHash == "" || !strings.Contains(body, expectedHash) || !strings.Contains(body, "mktemp /usr/local/bin/.fleet-agent.XXXXXX") || !strings.Contains(body, "chmod 755") || !strings.Contains(body, "systemctl restart fleet-agent") {
 		t.Fatalf("expected install.sh to embed SHA-256 %s, mktemp, and systemctl restart", expectedHash)
+	}
+}
+
+func TestBatch4LegacyDuplicateRunningJobsUpgradeAndHashCache(t *testing.T) {
+	legacyPath := filepath.Join(t.TempDir(), "legacy_dup_running.db")
+	rawDB, err := sql.Open("sqlite", legacyPath)
+	if err != nil {
+		t.Fatalf("open legacy sqlite failed: %v", err)
+	}
+	_, err = rawDB.Exec(`
+		CREATE TABLE compose_deploy_jobs (
+			id TEXT PRIMARY KEY NOT NULL,
+			stack_id TEXT NOT NULL,
+			name TEXT NOT NULL,
+			target_tag TEXT,
+			status TEXT NOT NULL DEFAULT 'running',
+			total_nodes INTEGER DEFAULT 0,
+			completed_nodes INTEGER DEFAULT 0,
+			deployed_nodes_json TEXT DEFAULT '[]',
+			errors_json TEXT DEFAULT '[]',
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL
+		) WITHOUT ROWID;
+		INSERT INTO compose_deploy_jobs (id, stack_id, name, status, created_at, updated_at) VALUES ('j1', 's1', 'dup-app', 'running', 1, 1);
+		INSERT INTO compose_deploy_jobs (id, stack_id, name, status, created_at, updated_at) VALUES ('j2', 's2', 'dup-app', 'running', 2, 2);
+	`)
+	if err != nil {
+		t.Fatalf("seed legacy duplicate running jobs failed: %v", err)
+	}
+	_ = rawDB.Close()
+
+	// NewSQLiteStore must recover legacy running rows BEFORE creating the partial unique index.
+	st, err := store.NewSQLiteStore(legacyPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore failed on legacy DB with duplicate running jobs: %v", err)
+	}
+	defer st.Close()
+
+	j1, err := st.GetComposeDeployJob("j1")
+	if err != nil || j1.Status != "failed" {
+		t.Fatalf("expected legacy j1 recovered to failed, got %+v err=%v", j1, err)
+	}
+	j2, err := st.GetComposeDeployJob("j2")
+	if err != nil || j2.Status != "failed" {
+		t.Fatalf("expected legacy j2 recovered to failed, got %+v err=%v", j2, err)
+	}
+
+	// Verify fileSHA256Hex caches and invalidates when file content changes.
+	p := filepath.Join(t.TempDir(), "agent.bin")
+	_ = os.WriteFile(p, []byte("v1"), 0644)
+	h1 := fileSHA256Hex(p)
+	h1Cached := fileSHA256Hex(p)
+	if h1 == "" || h1 != h1Cached {
+		t.Fatalf("expected stable cached hash, got %q vs %q", h1, h1Cached)
+	}
+	_ = os.WriteFile(p, []byte("v2-longer-binary"), 0644)
+	h2 := fileSHA256Hex(p)
+	if h2 == "" || h2 == h1 {
+		t.Fatalf("expected hash cache to invalidate on file update, got %q == %q", h2, h1)
 	}
 }

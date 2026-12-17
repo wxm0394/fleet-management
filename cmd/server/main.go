@@ -664,7 +664,8 @@ if [ -z "$EXPECTED_SHA256" ]; then
 fi
 
 DOWNLOAD_URL="{{.ServerURL}}/fleet-agent-linux-${AGENT_ARCH}"
-TMP_BIN=$(mktemp /tmp/fleet-agent.XXXXXX)
+mkdir -p /usr/local/bin
+TMP_BIN=$(mktemp /usr/local/bin/.fleet-agent.XXXXXX)
 trap 'rm -f "$TMP_BIN"' EXIT
 
 echo "[+] Downloading fleet-agent (${AGENT_ARCH}) from ${DOWNLOAD_URL}..."
@@ -685,8 +686,8 @@ if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
 fi
 echo "[+] Binary SHA-256 verified: ${ACTUAL_SHA256}"
 
+chmod 755 "$TMP_BIN"
 mv "$TMP_BIN" /usr/local/bin/fleet-agent
-chmod +x /usr/local/bin/fleet-agent
 
 mkdir -p /etc/systemd/system
 
