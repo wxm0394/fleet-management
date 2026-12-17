@@ -364,29 +364,118 @@ func handlePTY(w http.ResponseWriter, r *http.Request) {
 
 var caddyAdminBaseURL = "http://127.0.0.1:2019"
 
-func caddyAdminRequest(client *http.Client, method, path string, body any) (int, string, error) {
+const (
+	fleetRouteIDPrefix = "fleet_route_"
+	fleetCertTag       = "fleet-managed"
+)
+
+func caddyAdminRequest(client *http.Client, method, path string, body any) (int, []byte, error) {
 	var bodyReader io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return 0, "", err
+			return 0, nil, err
 		}
 		bodyReader = bytes.NewReader(b)
 	}
 	req, err := http.NewRequest(method, strings.TrimRight(caddyAdminBaseURL, "/")+path, bodyReader)
 	if err != nil {
-		return 0, "", err
+		return 0, nil, err
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, "", err
+		return 0, nil, err
 	}
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(resp.Body)
-	return resp.StatusCode, string(respBody), nil
+	return resp.StatusCode, respBody, nil
+}
+
+func serverListensOnFleetPort(srv map[string]interface{}) bool {
+	rawListen, ok := srv["listen"]
+	if !ok {
+		return false
+	}
+	list, ok := rawListen.([]interface{})
+	if !ok {
+		return false
+	}
+	for _, item := range list {
+		addr, _ := item.(string)
+		addr = strings.TrimSpace(addr)
+		if addr == ":443" || addr == ":80" || strings.HasSuffix(addr, ":443") || strings.HasSuffix(addr, ":80") {
+			return true
+		}
+	}
+	return false
+}
+
+func isFleetManagedRoute(route map[string]interface{}) bool {
+	id, _ := route["@id"].(string)
+	return strings.HasPrefix(id, fleetRouteIDPrefix)
+}
+
+func isFleetManagedCert(cert map[string]interface{}) bool {
+	rawTags, ok := cert["tags"]
+	if !ok {
+		return false
+	}
+	tags, ok := rawTags.([]interface{})
+	if !ok {
+		return false
+	}
+	for _, t := range tags {
+		if ts, ok := t.(string); ok && ts == fleetCertTag {
+			return true
+		}
+	}
+	return false
+}
+
+func buildFleetRoutes(payload protocol.CaddySyncPayload) []map[string]interface{} {
+	routes := make([]map[string]interface{}, 0, len(payload.Routes))
+	for _, r := range payload.Routes {
+		routeID := r.ID
+		if routeID == "" {
+			routeID = r.Domain
+		}
+		routes = append(routes, map[string]interface{}{
+			"@id": fleetRouteIDPrefix + routeID,
+			"match": []map[string]interface{}{
+				{
+					"host": []string{r.Domain},
+				},
+			},
+			"handle": []map[string]interface{}{
+				{
+					"handler": "reverse_proxy",
+					"upstreams": []map[string]interface{}{
+						{
+							"dial": r.Upstream,
+						},
+					},
+				},
+			},
+		})
+	}
+	return routes
+}
+
+func buildFleetCerts(payload protocol.CaddySyncPayload) []map[string]interface{} {
+	certs := make([]map[string]interface{}, 0, len(payload.Certificates))
+	for _, c := range payload.Certificates {
+		if c.CertPEM != "" && c.KeyPEM != "" {
+			certs = append(certs, map[string]interface{}{
+				"certificate": c.CertPEM,
+				"key":         c.KeyPEM,
+				"tags":        []string{fleetCertTag},
+			})
+		}
+	}
+	return certs
 }
 
 func handleCaddySync(w http.ResponseWriter, r *http.Request) {
@@ -409,31 +498,95 @@ func handleCaddySync(w http.ResponseWriter, r *http.Request) {
 	}
 
 	client := &http.Client{Timeout: 5 * time.Second}
-	apps, _ := caddyConfig["apps"].(map[string]interface{})
+	fleetRoutes := buildFleetRoutes(payload)
+	fleetCerts := buildFleetCerts(payload)
 
-	// 1. Incrementally update only the dedicated "fleet_srv" HTTP server so non-fleet Caddy sites are preserved.
-	if httpApp, hasHTTP := apps["http"].(map[string]interface{}); hasHTTP {
-		servers, _ := httpApp["servers"].(map[string]interface{})
-		fleetSrv := servers["fleet_srv"]
+	// 1. Inspect existing HTTP servers so we never conflict on :443/:80 and never wipe user sites.
+	srvStatus, srvBody, err := caddyAdminRequest(client, http.MethodGet, "/config/apps/http/servers", nil)
+	if err != nil {
+		_ = json.NewEncoder(w).Encode(protocol.CaddySyncResponse{
+			Success: false,
+			Message: "Caddy Admin API unreachable (" + caddyAdminBaseURL + "): " + err.Error() + ". Check if Caddy is running on host.",
+			Config:  caddyConfig,
+		})
+		return
+	}
 
-		status, _, err := caddyAdminRequest(client, http.MethodGet, "/config/apps/http/servers", nil)
-		if err != nil {
+	var existingServers map[string]map[string]interface{}
+	if srvStatus == http.StatusOK && len(bytes.TrimSpace(srvBody)) > 0 {
+		_ = json.Unmarshal(srvBody, &existingServers)
+	}
+
+	// Check if an existing non-fleet server already owns :443 or :80.
+	sharedServerName := ""
+	for name, srv := range existingServers {
+		if name == "fleet_srv" {
+			continue
+		}
+		if serverListensOnFleetPort(srv) {
+			sharedServerName = name
+			break
+		}
+	}
+
+	if sharedServerName != "" {
+		// Inject/replace only fleet_route_* entries inside the existing server's routes slice.
+		srv := existingServers[sharedServerName]
+		mergedRoutes := make([]interface{}, 0, len(fleetRoutes))
+		if rawRoutes, ok := srv["routes"].([]interface{}); ok {
+			for _, item := range rawRoutes {
+				if rm, ok := item.(map[string]interface{}); ok && isFleetManagedRoute(rm) {
+					continue
+				}
+				mergedRoutes = append(mergedRoutes, item)
+			}
+		}
+		for _, fr := range fleetRoutes {
+			mergedRoutes = append(mergedRoutes, fr)
+		}
+
+		// Use PATCH if routes key exists, otherwise PUT to create it.
+		method := http.MethodPut
+		if _, hasRoutes := srv["routes"]; hasRoutes {
+			method = http.MethodPatch
+		}
+		st, body, err := caddyAdminRequest(client, method, "/config/apps/http/servers/"+sharedServerName+"/routes", mergedRoutes)
+		if err != nil || st < 200 || st >= 300 {
+			msg := string(body)
+			if err != nil {
+				msg = err.Error()
+			}
 			_ = json.NewEncoder(w).Encode(protocol.CaddySyncResponse{
 				Success: false,
-				Message: "Caddy Admin API unreachable (" + caddyAdminBaseURL + "): " + err.Error() + ". Check if Caddy is running on host.",
+				Message: "Caddy Admin API shared-server route sync error: " + msg,
 				Config:  caddyConfig,
 			})
 			return
 		}
-		var putStatus int
-		var putBody string
-		if status == http.StatusOK {
-			putStatus, putBody, err = caddyAdminRequest(client, http.MethodPut, "/config/apps/http/servers/fleet_srv", fleetSrv)
-		} else {
-			putStatus, putBody, err = caddyAdminRequest(client, http.MethodPut, "/config/apps/http", httpApp)
+		// Ensure stale standalone fleet_srv is removed if it existed previously.
+		if _, hasFleetSrv := existingServers["fleet_srv"]; hasFleetSrv {
+			_, _, _ = caddyAdminRequest(client, http.MethodDelete, "/config/apps/http/servers/fleet_srv", nil)
 		}
-		if err != nil || putStatus < 200 || putStatus >= 300 {
-			msg := putBody
+	} else if len(fleetRoutes) > 0 {
+		fleetSrv := map[string]interface{}{
+			"listen": []string{":443", ":80"},
+			"routes": fleetRoutes,
+		}
+		var st int
+		var body []byte
+		if srvStatus == http.StatusOK && existingServers != nil {
+			// Caddy API: POST on an object key creates or replaces it (PUT fails with 409 if key exists).
+			st, body, err = caddyAdminRequest(client, http.MethodPost, "/config/apps/http/servers/fleet_srv", fleetSrv)
+		} else {
+			httpApp := map[string]interface{}{
+				"servers": map[string]interface{}{
+					"fleet_srv": fleetSrv,
+				},
+			}
+			st, body, err = caddyAdminRequest(client, http.MethodPost, "/config/apps/http", httpApp)
+		}
+		if err != nil || st < 200 || st >= 300 {
+			msg := string(body)
 			if err != nil {
 				msg = err.Error()
 			}
@@ -445,41 +598,72 @@ func handleCaddySync(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		// 0 fleet routes: remove only fleet_srv, leaving unrelated servers intact.
-		delStatus, delBody, err := caddyAdminRequest(client, http.MethodDelete, "/config/apps/http/servers/fleet_srv", nil)
-		if err != nil {
-			_ = json.NewEncoder(w).Encode(protocol.CaddySyncResponse{
-				Success: false,
-				Message: "Caddy Admin API unreachable (" + caddyAdminBaseURL + "): " + err.Error(),
-				Config:  caddyConfig,
-			})
-			return
-		}
-		if delStatus != http.StatusOK && delStatus != http.StatusNotFound {
-			_ = json.NewEncoder(w).Encode(protocol.CaddySyncResponse{
-				Success: false,
-				Message: "Caddy Admin API delete error: " + delBody,
-				Config:  caddyConfig,
-			})
-			return
+		// 0 fleet routes: remove only fleet_srv if present.
+		if _, hasFleetSrv := existingServers["fleet_srv"]; hasFleetSrv {
+			delStatus, delBody, err := caddyAdminRequest(client, http.MethodDelete, "/config/apps/http/servers/fleet_srv", nil)
+			if err != nil || (delStatus != http.StatusOK && delStatus != http.StatusNotFound) {
+				msg := string(delBody)
+				if err != nil {
+					msg = err.Error()
+				}
+				_ = json.NewEncoder(w).Encode(protocol.CaddySyncResponse{
+					Success: false,
+					Message: "Caddy Admin API delete error: " + msg,
+					Config:  caddyConfig,
+				})
+				return
+			}
 		}
 	}
 
-	// 2. Incrementally sync TLS load_pem certificates when provided.
-	if tlsApp, hasTLS := apps["tls"].(map[string]interface{}); hasTLS {
-		certsMap, _ := tlsApp["certificates"].(map[string]interface{})
-		loadPEM := certsMap["load_pem"]
-		status, _, err := caddyAdminRequest(client, http.MethodGet, "/config/apps/tls/certificates", nil)
-		if err == nil {
-			var tlsStatus int
-			var tlsBody string
-			if status == http.StatusOK {
-				tlsStatus, tlsBody, err = caddyAdminRequest(client, http.MethodPut, "/config/apps/tls/certificates/load_pem", loadPEM)
-			} else {
-				tlsStatus, tlsBody, err = caddyAdminRequest(client, http.MethodPut, "/config/apps/tls", tlsApp)
+	// 2. Incrementally merge/clean fleet-managed TLS load_pem certs while preserving host-owned load_pem certs.
+	pemStatus, pemBody, pemErr := caddyAdminRequest(client, http.MethodGet, "/config/apps/tls/certificates/load_pem", nil)
+	if pemErr == nil {
+		if pemStatus == http.StatusOK && len(bytes.TrimSpace(pemBody)) > 0 {
+			var existingPEM []map[string]interface{}
+			_ = json.Unmarshal(pemBody, &existingPEM)
+			mergedPEM := make([]map[string]interface{}, 0, len(existingPEM)+len(fleetCerts))
+			hadFleetCert := false
+			for _, item := range existingPEM {
+				if isFleetManagedCert(item) {
+					hadFleetCert = true
+					continue
+				}
+				mergedPEM = append(mergedPEM, item)
 			}
-			if err != nil || tlsStatus < 200 || tlsStatus >= 300 {
-				msg := tlsBody
+			mergedPEM = append(mergedPEM, fleetCerts...)
+			// Only write back if we have fleet certs to sync OR we need to clean up previously synced fleet certs.
+			if len(fleetCerts) > 0 || hadFleetCert {
+				st, body, err := caddyAdminRequest(client, http.MethodPatch, "/config/apps/tls/certificates/load_pem", mergedPEM)
+				if err != nil || st < 200 || st >= 300 {
+					msg := string(body)
+					if err != nil {
+						msg = err.Error()
+					}
+					_ = json.NewEncoder(w).Encode(protocol.CaddySyncResponse{
+						Success: false,
+						Message: "Caddy Admin API TLS sync error: " + msg,
+						Config:  caddyConfig,
+					})
+					return
+				}
+			}
+		} else if len(fleetCerts) > 0 {
+			certsStatus, _, _ := caddyAdminRequest(client, http.MethodGet, "/config/apps/tls/certificates", nil)
+			var st int
+			var body []byte
+			if certsStatus == http.StatusOK {
+				st, body, err = caddyAdminRequest(client, http.MethodPut, "/config/apps/tls/certificates/load_pem", fleetCerts)
+			} else {
+				tlsApp := map[string]interface{}{
+					"certificates": map[string]interface{}{
+						"load_pem": fleetCerts,
+					},
+				}
+				st, body, err = caddyAdminRequest(client, http.MethodPost, "/config/apps/tls", tlsApp)
+			}
+			if err != nil || st < 200 || st >= 300 {
+				msg := string(body)
 				if err != nil {
 					msg = err.Error()
 				}
@@ -495,43 +679,14 @@ func handleCaddySync(w http.ResponseWriter, r *http.Request) {
 
 	_ = json.NewEncoder(w).Encode(protocol.CaddySyncResponse{
 		Success: true,
-		Message: "Caddy configuration incrementally updated in memory (fleet_srv)",
+		Message: "Caddy configuration incrementally updated in memory",
 		Config:  caddyConfig,
 	})
 }
 
 func buildCaddyConfig(payload protocol.CaddySyncPayload) map[string]interface{} {
-	// Build Caddy JSON v2 configuration with zero-disk cert loading via tls.certificates.load_pem
-	var tlsCerts []map[string]interface{}
-	for _, c := range payload.Certificates {
-		if c.CertPEM != "" && c.KeyPEM != "" {
-			tlsCerts = append(tlsCerts, map[string]interface{}{
-				"certificate": c.CertPEM,
-				"key":         c.KeyPEM,
-			})
-		}
-	}
-
-	var routes []map[string]interface{}
-	for _, r := range payload.Routes {
-		routes = append(routes, map[string]interface{}{
-			"match": []map[string]interface{}{
-				{
-					"host": []string{r.Domain},
-				},
-			},
-			"handle": []map[string]interface{}{
-				{
-					"handler": "reverse_proxy",
-					"upstreams": []map[string]interface{}{
-						{
-							"dial": r.Upstream,
-						},
-					},
-				},
-			},
-		})
-	}
+	tlsCerts := buildFleetCerts(payload)
+	routes := buildFleetRoutes(payload)
 
 	apps := map[string]interface{}{}
 	if len(routes) > 0 {
@@ -544,7 +699,6 @@ func buildCaddyConfig(payload protocol.CaddySyncPayload) map[string]interface{} 
 			},
 		}
 	}
-
 	if len(tlsCerts) > 0 {
 		apps["tls"] = map[string]interface{}{
 			"certificates": map[string]interface{}{
@@ -552,7 +706,6 @@ func buildCaddyConfig(payload protocol.CaddySyncPayload) map[string]interface{} 
 			},
 		}
 	}
-
 	return map[string]interface{}{
 		"apps": apps,
 	}
@@ -587,7 +740,7 @@ func handleComposeDeploy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, "docker", "compose", "-f", composePath, "up", "-d")

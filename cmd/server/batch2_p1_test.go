@@ -58,13 +58,13 @@ func TestBatch2ExactTagMatchingAndDefaultTags(t *testing.T) {
 }
 
 func TestBatch2EnvOrDefaultAndLongTimeoutHelper(t *testing.T) {
-	t.Setenv("ADMIN_PASSWORD", "legacy-pass")
-	if got := envOrDefault([]string{"FLEET_ADMIN_PASS", "ADMIN_PASSWORD"}, "fallback"); got != "legacy-pass" {
-		t.Fatalf("expected fallback to ADMIN_PASSWORD, got %q", got)
+	t.Setenv("DATABASE_PATH", "/legacy/fleet.db")
+	if got := envOrDefault([]string{"FLEET_DB_PATH", "DATABASE_PATH"}, "fleet.db"); got != "/legacy/fleet.db" {
+		t.Fatalf("expected fallback to DATABASE_PATH, got %q", got)
 	}
-	t.Setenv("FLEET_ADMIN_PASS", "canonical-pass")
-	if got := envOrDefault([]string{"FLEET_ADMIN_PASS", "ADMIN_PASSWORD"}, "fallback"); got != "canonical-pass" {
-		t.Fatalf("expected FLEET_ADMIN_PASS precedence, got %q", got)
+	t.Setenv("FLEET_DB_PATH", "/data/fleet.db")
+	if got := envOrDefault([]string{"FLEET_DB_PATH", "DATABASE_PATH"}, "fleet.db"); got != "/data/fleet.db" {
+		t.Fatalf("expected FLEET_DB_PATH precedence, got %q", got)
 	}
 }
 
@@ -198,7 +198,12 @@ func TestBatch2DeleteRevokeNodeTokenAndRoute(t *testing.T) {
 		t.Fatalf("expected at least 2 caddy syncs ending with 0 routes after deleting last route, got %v", gotCounts)
 	}
 
-	// 3. Delete/revoke node -> closes session and removes node from DB
+	// Record a metrics history sample to verify DELETE cleans node_metrics_history
+	if err := db.RecordNodeMetricsSample(nodeID, 42.5, 50.0, 512, 100, 200, 45.0, time.Now().Unix()); err != nil {
+		t.Fatalf("RecordNodeMetricsSample: %v", err)
+	}
+
+	// 3. Delete/revoke node -> closes session and removes node + metrics history from DB
 	dNodeReq, _ := http.NewRequest(http.MethodDelete, srv.URL+"/api/v1/nodes/"+nodeID, nil)
 	dNodeReq.Header.Set("X-Admin-Key", adminPass)
 	dNodeResp, err := http.DefaultClient.Do(dNodeReq)
@@ -212,5 +217,12 @@ func TestBatch2DeleteRevokeNodeTokenAndRoute(t *testing.T) {
 	}
 	if db.AuthenticateNode(nodeID, nodeSec, "127.0.0.1") {
 		t.Fatal("deleted node must no longer authenticate")
+	}
+	hist, err := db.GetNodeMetricsHistory(nodeID, time.Now().Add(-time.Hour).Unix(), 100)
+	if err != nil {
+		t.Fatalf("GetNodeMetricsHistory: %v", err)
+	}
+	if len(hist) != 0 {
+		t.Fatalf("expected node_metrics_history to be cleared on node delete, got %d rows", len(hist))
 	}
 }

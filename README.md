@@ -133,6 +133,8 @@ server {
 - 主密钥通过环境变量 `FLEET_ENCRYPTION_KEY` 提供（支持 64 位 Hex 字符、Base64 字符串或 32 字节原始密钥）；也可设置 `FLEET_REQUIRE_ENCRYPTION_KEY=true` 强制启动校验。
 - 若未显式配置 `FLEET_ENCRYPTION_KEY`，控制面会自动在数据库同目录生成并持久化 `.fleet_encryption_key`（权限 `0600`），避免重启后密钥丢失。
 - **⚠️ 备份与迁移提示**：`GET /api/v1/backup` 热备份**仅导出 SQLite 数据库文件，不包含加密密钥**。跨机恢复或容器重建时，请务必同步备份并恢复 `FLEET_ENCRYPTION_KEY`（或 `.fleet_encryption_key`），否则数据库中的加密凭据与证书私钥将无法解密。
+- **⚠️ 旧版 Docker 升级提示**：早期版本未对齐 `FLEET_DB_PATH`，数据库 `fleet.db` 与 `.fleet_encryption_key` 位于容器内 `/root/`；新版 `docker-compose.yml` 已统一持久化到 `/data/` 卷。若旧容器里已有数据，升级前请先从旧容器 `/root/` 拷出这两个文件并放入 `/data/`。
+- **节点吊销说明**：调用 `DELETE /api/v1/nodes/{id}` 会立即关闭活跃隧道、删除控制面节点/路由/指标记录并阻止该节点重连，但**不会远程清理节点本地已有的 Caddy 配置或容器**（被攻破节点不可信）。
 
 ---
 
