@@ -261,9 +261,38 @@
                         <label class="block text-xs font-medium text-gray-300 mb-1">YAML Content</label>
                         <textarea id="stack-yaml" rows="6" class="bg-gray-800 border border-gray-600 rounded w-full p-2 text-xs font-mono text-white custom-scrollbar" placeholder="services:&#10;  nginx:&#10;    image: nginx:alpine&#10;    ports:&#10;      - '8081:80'"></textarea>
                     </div>
+                    <div>
+                        <div class="flex items-center justify-between mb-1">
+                            <label class="block text-xs font-medium text-gray-300">Environment Variables (.env, encrypted at rest — leave blank to keep existing)</label>
+                            <label class="inline-flex items-center gap-1.5 text-[11px] text-gray-400 cursor-pointer">
+                                <input id="stack-clear-env" type="checkbox" class="rounded bg-gray-800 border-gray-600">
+                                <span>Clear saved .env</span>
+                            </label>
+                        </div>
+                        <textarea id="stack-env" rows="3" class="bg-gray-800 border border-gray-600 rounded w-full p-2 text-xs font-mono text-white custom-scrollbar" placeholder="KEY=value&#10;POSTGRES_PASSWORD=..."></textarea>
+                    </div>
                     <div class="flex items-center justify-between gap-3">
                         <span id="stack-deploy-status" class="text-xs text-gray-400"></span>
-                        <button id="stack-deploy-btn" class="bg-teal-600 hover:bg-teal-500 text-white font-bold py-2 px-6 rounded text-sm">Deploy Stack</button>
+                        <div class="flex items-center gap-2">
+                            <button id="stack-cancel-btn" type="button" class="hidden bg-red-700 hover:bg-red-600 text-white font-bold py-2 px-4 rounded text-xs">Cancel Deploy</button>
+                            <button id="stack-deploy-btn" type="button" class="bg-teal-600 hover:bg-teal-500 text-white font-bold py-2 px-6 rounded text-sm">Deploy / Update Stack</button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Stack Live Status & Logs Inspector -->
+                <div id="stack-inspector-panel" class="hidden bg-gray-900/80 border border-teal-800/60 rounded-lg p-4 space-y-3 text-xs">
+                    <div class="flex items-center justify-between">
+                        <h3 id="stack-inspector-title" class="font-bold text-teal-300">Stack Status &amp; Logs</h3>
+                        <button type="button" onclick="document.getElementById('stack-inspector-panel').classList.add('hidden')" class="text-gray-400 hover:text-white">Hide</button>
+                    </div>
+                    <div id="stack-status-nodes" class="space-y-2"></div>
+                    <div id="stack-logs-wrap" class="hidden space-y-1.5">
+                        <div class="flex items-center justify-between">
+                            <span id="stack-logs-label" class="font-mono text-gray-300"></span>
+                            <button id="stack-logs-refresh" type="button" class="text-teal-400 hover:underline">Refresh Logs</button>
+                        </div>
+                        <pre id="stack-logs-pre" class="bg-black/80 border border-gray-700 rounded p-3 text-[11px] font-mono text-gray-200 overflow-x-auto max-h-60 whitespace-pre-wrap"></pre>
                     </div>
                 </div>
 
@@ -1326,11 +1355,17 @@
             }
         });
 
-        // Wire Docker Compose Stack deploy button & list
+        // Wire Docker Compose Stack full lifecycle (deploy/update, .env, cancel, status, logs, down, delete)
+        let cachedComposeStacks = [];
+        let activeComposeJobId = null;
+        let activeLogsStackId = null;
+        let activeLogsNodeId = null;
+
         async function fetchComposeStacks() {
             const res = await apiFetch('/api/v1/stacks');
             if (!res.ok) return;
             const stacks = (await res.json()) || [];
+            cachedComposeStacks = stacks;
             const container = document.getElementById('stacks-list-container');
             if (!container) return;
             if (stacks.length === 0) {
@@ -1339,18 +1374,30 @@
             }
             container.innerHTML = stacks.map(s => {
                 const progressText = (s.last_job_total > 0) ? `<span class="ml-2 text-xs text-gray-400 font-mono">(${Number(s.last_job_completed || 0)}/${Number(s.last_job_total)} nodes)</span>` : '';
+                const envBadge = s.has_env ? `<span class="ml-2 px-1.5 py-0.5 rounded bg-indigo-900/70 text-indigo-200 text-[10px] font-mono" title="${escapeHTML((s.env_keys || []).join(', '))}">.env (${(s.env_keys || []).length} keys)</span>` : '';
                 const errorsHTML = (Array.isArray(s.last_job_errors) && s.last_job_errors.length > 0)
                     ? `<div class="mt-2 text-xs text-red-300 bg-red-950/50 border border-red-900/60 rounded p-2 font-mono break-all">${escapeHTML(s.last_job_errors.join(' | '))}</div>`
                     : '';
+                const badgeClass = s.status === 'deployed' ? 'bg-green-900/60 text-green-300'
+                    : (s.status === 'failed' ? 'bg-red-900/60 text-red-300'
+                    : (s.status === 'deploying' ? 'bg-blue-900/60 text-blue-300'
+                    : (s.status === 'canceled' ? 'bg-amber-900/60 text-amber-300' : 'bg-gray-700 text-gray-300')));
                 return `
                 <div class="bg-gray-900 border border-gray-700 rounded p-3">
-                    <div class="flex justify-between items-center">
+                    <div class="flex flex-wrap justify-between items-center gap-2">
                         <div>
                             <span class="font-bold text-white">${escapeHTML(s.name)}</span>
                             <span class="ml-2 text-gray-400">target: <code class="text-teal-300">${escapeHTML(s.target_tag || 'all')}</code></span>
+                            ${envBadge}
                             ${progressText}
                         </div>
-                        <span class="px-2 py-0.5 rounded text-xs font-semibold ${s.status === 'deployed' ? 'bg-green-900/60 text-green-300' : (s.status === 'failed' ? 'bg-red-900/60 text-red-300' : (s.status === 'deploying' ? 'bg-blue-900/60 text-blue-300' : 'bg-gray-700 text-gray-300'))}">${escapeHTML(s.status || 'pending')}</span>
+                        <div class="flex items-center gap-2">
+                            <span class="px-2 py-0.5 rounded text-xs font-semibold ${badgeClass}">${escapeHTML(s.status || 'pending')}</span>
+                            <button type="button" data-stack-action="edit" data-stack-id="${escapeHTML(s.id)}" class="text-blue-400 hover:underline">Edit</button>
+                            <button type="button" data-stack-action="status" data-stack-id="${escapeHTML(s.id)}" class="text-teal-400 hover:underline">Status &amp; Logs</button>
+                            <button type="button" data-stack-action="down" data-stack-id="${escapeHTML(s.id)}" class="text-amber-400 hover:underline">Down</button>
+                            <button type="button" data-stack-action="delete" data-stack-id="${escapeHTML(s.id)}" class="text-red-400 hover:underline">Delete</button>
+                        </div>
                     </div>
                     ${errorsHTML}
                 </div>
@@ -1358,11 +1405,138 @@
             }).join('');
         }
 
+        async function loadStackStatus(stackId, stackName) {
+            const panel = document.getElementById('stack-inspector-panel');
+            const title = document.getElementById('stack-inspector-title');
+            const nodesEl = document.getElementById('stack-status-nodes');
+            const logsWrap = document.getElementById('stack-logs-wrap');
+            title.textContent = 'Stack Status & Logs — ' + stackName;
+            nodesEl.innerHTML = '<div class="text-gray-400">Querying target nodes...</div>';
+            logsWrap.classList.add('hidden');
+            panel.classList.remove('hidden');
+
+            const res = await apiFetch(`/api/v1/stacks/item/${encodeURIComponent(stackId)}/status`);
+            if (!res.ok) {
+                nodesEl.innerHTML = `<div class="text-red-400">Failed: ${escapeHTML(await res.text())}</div>`;
+                return;
+            }
+            const data = await res.json();
+            const list = data.nodes || [];
+            if (list.length === 0) {
+                nodesEl.innerHTML = '<div class="text-gray-500">No online target nodes match this stack.</div>';
+                return;
+            }
+            nodesEl.innerHTML = list.map(n => {
+                const svcs = (n.services || []).length > 0
+                    ? n.services.map(sv => `<div class="flex justify-between font-mono text-[11px] py-0.5"><span class="text-white">${escapeHTML(sv.service || sv.name)}</span><span class="${sv.state === 'running' ? 'text-emerald-400' : 'text-amber-400'}">${escapeHTML(sv.status || sv.state)}</span></div>`).join('')
+                    : `<div class="text-gray-500">${escapeHTML(n.error || 'No containers found')}</div>`;
+                return `
+                    <div class="bg-gray-800/70 border border-gray-700 rounded p-2.5">
+                        <div class="flex justify-between items-center mb-1">
+                            <span class="font-semibold text-white">${escapeHTML(n.hostname)}</span>
+                            <button type="button" data-stack-logs-node="${escapeHTML(n.node_id)}" data-stack-logs-id="${escapeHTML(stackId)}" data-stack-logs-host="${escapeHTML(n.hostname)}" class="text-teal-400 hover:underline">View Logs</button>
+                        </div>
+                        ${svcs}
+                    </div>
+                `;
+            }).join('');
+        }
+
+        async function loadStackLogs(stackId, nodeId, hostname) {
+            activeLogsStackId = stackId;
+            activeLogsNodeId = nodeId;
+            const wrap = document.getElementById('stack-logs-wrap');
+            const label = document.getElementById('stack-logs-label');
+            const pre = document.getElementById('stack-logs-pre');
+            label.textContent = 'Logs on ' + (hostname || nodeId);
+            pre.textContent = 'Loading logs...';
+            wrap.classList.remove('hidden');
+            const res = await apiFetch(`/api/v1/stacks/item/${encodeURIComponent(stackId)}/logs?node_id=${encodeURIComponent(nodeId)}&lines=120`);
+            if (!res.ok) {
+                pre.textContent = 'Failed: ' + await res.text();
+                return;
+            }
+            const data = await res.json();
+            pre.textContent = data.logs || data.error || '(empty)';
+        }
+
+        document.getElementById('stack-logs-refresh')?.addEventListener('click', () => {
+            if (activeLogsStackId && activeLogsNodeId) {
+                loadStackLogs(activeLogsStackId, activeLogsNodeId, document.getElementById('stack-logs-label')?.textContent?.replace(/^Logs on /, ''));
+            }
+        });
+
+        document.getElementById('stack-status-nodes')?.addEventListener('click', (e) => {
+            const btn = e.target.closest('[data-stack-logs-node]');
+            if (!btn) return;
+            loadStackLogs(btn.dataset.stackLogsId, btn.dataset.stackLogsNode, btn.dataset.stackLogsHost);
+        });
+
+        document.getElementById('stacks-list-container')?.addEventListener('click', async (e) => {
+            const btn = e.target.closest('[data-stack-action]');
+            if (!btn) return;
+            const stackId = btn.dataset.stackId;
+            const action = btn.dataset.stackAction;
+            const stack = cachedComposeStacks.find(x => x.id === stackId);
+            if (!stack) return;
+
+            if (action === 'edit') {
+                document.getElementById('stack-name').value = stack.name || '';
+                document.getElementById('stack-tag').value = stack.target_tag || 'all';
+                document.getElementById('stack-yaml').value = stack.yaml_content || '';
+                document.getElementById('stack-env').value = '';
+                document.getElementById('stack-clear-env').checked = false;
+                document.getElementById('stack-deploy-status').textContent = `Loaded "${stack.name}" for editing (existing .env preserved unless overwritten or cleared).`;
+            } else if (action === 'status') {
+                loadStackStatus(stack.id, stack.name);
+            } else if (action === 'down') {
+                if (!confirm(`Stop and remove containers for stack "${stack.name}"? (Volumes are preserved by default.)`)) return;
+                const removeVolumes = confirm(`Also DELETE Docker volumes for "${stack.name}"? Click Cancel to KEEP volumes (recommended).`);
+                const statusEl = document.getElementById('stack-deploy-status');
+                if (statusEl) statusEl.textContent = `Tearing down "${stack.name}"...`;
+                const res = await apiFetch(`/api/v1/stacks/item/${encodeURIComponent(stack.id)}/down`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ remove_volumes: removeVolumes, delete_record: false })
+                });
+                if (res.ok) {
+                    const data = await res.json();
+                    const errSuffix = (data.errors && data.errors.length) ? ` · Errors: ${data.errors.join('; ')}` : '';
+                    if (statusEl) statusEl.textContent = `Stopped "${stack.name}" on ${(data.stopped_nodes || []).length} node(s)${errSuffix}`;
+                } else {
+                    if (statusEl) statusEl.textContent = 'Down failed: ' + await res.text();
+                }
+                fetchComposeStacks();
+            } else if (action === 'delete') {
+                if (!confirm(`Delete stack record "${stack.name}" from panel? (Does not stop running containers — use Down first if needed.)`)) return;
+                const res = await apiFetch(`/api/v1/stacks/item/${encodeURIComponent(stack.id)}`, { method: 'DELETE' });
+                if (!res.ok) alert('Delete failed: ' + await res.text());
+                fetchComposeStacks();
+            }
+        });
+
+        document.getElementById('stack-cancel-btn')?.addEventListener('click', async () => {
+            if (!activeComposeJobId) return;
+            const statusEl = document.getElementById('stack-deploy-status');
+            const res = await apiFetch(`/api/v1/stacks/jobs/${encodeURIComponent(activeComposeJobId)}/cancel`, { method: 'POST' });
+            if (res.ok) {
+                if (statusEl) statusEl.textContent = 'Deployment canceled.';
+                document.getElementById('stack-cancel-btn')?.classList.add('hidden');
+                activeComposeJobId = null;
+                fetchComposeStacks();
+            } else {
+                if (statusEl) statusEl.textContent = 'Cancel failed: ' + await res.text();
+            }
+        });
+
         document.getElementById('stack-deploy-btn')?.addEventListener('click', async () => {
             const name = document.getElementById('stack-name')?.value?.trim();
             const targetTag = document.getElementById('stack-tag')?.value?.trim() || 'all';
             const yamlContent = document.getElementById('stack-yaml')?.value || '';
+            const envContent = document.getElementById('stack-env')?.value || '';
+            const clearEnv = Boolean(document.getElementById('stack-clear-env')?.checked);
             const statusEl = document.getElementById('stack-deploy-status');
+            const cancelBtn = document.getElementById('stack-cancel-btn');
             if (!name || !yamlContent) {
                 if (statusEl) statusEl.textContent = 'Please enter both Stack Name and YAML Content.';
                 return;
@@ -1370,12 +1544,17 @@
             if (statusEl) statusEl.textContent = 'Deploying stack over Yamux tunnel...';
             const res = await apiFetch('/api/v1/stacks', {
                 method: 'POST',
-                body: JSON.stringify({ name, target_tag: targetTag, yaml_content: yamlContent })
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ name, target_tag: targetTag, yaml_content: yamlContent, env_content: envContent, clear_env: clearEnv })
             });
             if (res.ok) {
                 const data = await res.json();
+                document.getElementById('stack-env').value = '';
+                document.getElementById('stack-clear-env').checked = false;
                 fetchComposeStacks();
                 if (data.job_id && data.status === 'running') {
+                    activeComposeJobId = data.job_id;
+                    cancelBtn?.classList.remove('hidden');
                     if (statusEl) statusEl.textContent = `Deploying asynchronously... (0 / ${data.total_nodes || 0} nodes)`;
                     const pollJob = async () => {
                         for (let attempt = 0; attempt < 400; attempt++) {
@@ -1391,6 +1570,8 @@
                                     if (statusEl) statusEl.textContent = `Deploying... (${job.completed_nodes || 0} / ${job.total_nodes || 0} nodes)`;
                                     continue;
                                 }
+                                activeComposeJobId = null;
+                                cancelBtn?.classList.add('hidden');
                                 const errSuffix = (job.errors && job.errors.length) ? ` · Errors: ${job.errors.join('; ')}` : '';
                                 if (statusEl) statusEl.textContent = `Status: ${job.status} (${(job.deployed_nodes || []).length}/${job.total_nodes || 0} node(s))${errSuffix}`;
                                 fetchComposeStacks();
@@ -1408,7 +1589,7 @@
                     if (statusEl) statusEl.textContent = `Status: ${data.status} (${(data.deployed_nodes || []).length} node(s))`;
                 }
             } else {
-                if (statusEl) statusEl.textContent = 'Deploy failed.';
+                if (statusEl) statusEl.textContent = 'Deploy failed: ' + await res.text();
             }
         });
 

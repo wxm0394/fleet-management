@@ -74,6 +74,8 @@ type CaddySyncResponse struct {
 type ComposeDeployRequest struct {
 	Name        string `json:"name"`
 	YAMLContent string `json:"yaml_content"`
+	EnvContent  string `json:"env_content,omitempty"`
+	ClearEnv    bool   `json:"clear_env,omitempty"`
 }
 
 type ComposeDeployResponse struct {

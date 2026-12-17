@@ -119,6 +119,8 @@ type ComposeStackRecord struct {
 	LastJobCompleted int      `json:"last_job_completed,omitempty"`
 	LastJobTotal     int      `json:"last_job_total,omitempty"`
 	LastJobErrors    []string `json:"last_job_errors,omitempty"`
+	HasEnv           bool     `json:"has_env,omitempty"`
+	EnvKeys          []string `json:"env_keys,omitempty"`
 }
 
 type ComposeDeployJobRecord struct {
@@ -349,6 +351,7 @@ func NewSQLiteStore(dbPath string) (*Store, error) {
 	_, _ = db.Exec(`UPDATE nodes SET tags = '[]' WHERE tags = '{}' OR tags = ''`)
 	_, _ = db.Exec(`ALTER TABLE nodes ADD COLUMN keepalive_enabled INTEGER DEFAULT 0`)
 	_, _ = db.Exec(`ALTER TABLE nodes ADD COLUMN keepalive_cpu_percent INTEGER DEFAULT 20`)
+	_, _ = db.Exec(`ALTER TABLE compose_stacks ADD COLUMN env_content_encrypted TEXT DEFAULT ''`)
 	_, _ = db.Exec(`UPDATE compose_deploy_jobs SET status = 'failed', errors_json = '["interrupted by control plane restart"]', updated_at = ? WHERE status = 'running'`, time.Now().Unix())
 	_, _ = db.Exec(`UPDATE compose_stacks SET status = 'failed', updated_at = ? WHERE status = 'deploying'`, time.Now().Unix())
 	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_compose_deploy_jobs_running_name ON compose_deploy_jobs(name) WHERE status = 'running'`); err != nil {
@@ -967,7 +970,7 @@ func (s *Store) GetComposeStack(id string) (*ComposeStackRecord, error) {
 }
 
 func (s *Store) ListComposeStacks() ([]ComposeStackRecord, error) {
-	rows, err := s.db.Query(`SELECT id, name, COALESCE(target_tag, ''), COALESCE(yaml_content, ''), COALESCE(status, 'pending'), updated_at FROM compose_stacks ORDER BY updated_at DESC`)
+	rows, err := s.db.Query(`SELECT id, name, COALESCE(target_tag, ''), COALESCE(yaml_content, ''), COALESCE(env_content_encrypted, ''), COALESCE(status, 'pending'), updated_at FROM compose_stacks ORDER BY updated_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -975,9 +978,16 @@ func (s *Store) ListComposeStacks() ([]ComposeStackRecord, error) {
 	var list []ComposeStackRecord
 	for rows.Next() {
 		var r ComposeStackRecord
-		if err := rows.Scan(&r.ID, &r.Name, &r.TargetTag, &r.YAMLContent, &r.Status, &r.UpdatedAt); err != nil {
+		var encEnv string
+		if err := rows.Scan(&r.ID, &r.Name, &r.TargetTag, &r.YAMLContent, &encEnv, &r.Status, &r.UpdatedAt); err != nil {
 			_ = rows.Close()
 			return nil, err
+		}
+		if encEnv != "" {
+			r.HasEnv = true
+			if dec, decErr := DecryptCredentials(encEnv); decErr == nil {
+				r.EnvKeys = ExtractEnvKeys(dec)
+			}
 		}
 		list = append(list, r)
 	}
