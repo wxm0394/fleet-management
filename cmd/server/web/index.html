@@ -1242,15 +1242,25 @@
                 container.innerHTML = '<div class="text-gray-500 p-2">No Docker Compose stacks deployed yet.</div>';
                 return;
             }
-            container.innerHTML = stacks.map(s => `
-                <div class="bg-gray-900 border border-gray-700 rounded p-3 flex justify-between items-center">
-                    <div>
-                        <span class="font-bold text-white">${escapeHTML(s.name)}</span>
-                        <span class="ml-2 text-gray-400">target: <code class="text-teal-300">${escapeHTML(s.target_tag || 'all')}</code></span>
+            container.innerHTML = stacks.map(s => {
+                const progressText = (s.last_job_total > 0) ? `<span class="ml-2 text-xs text-gray-400 font-mono">(${Number(s.last_job_completed || 0)}/${Number(s.last_job_total)} nodes)</span>` : '';
+                const errorsHTML = (Array.isArray(s.last_job_errors) && s.last_job_errors.length > 0)
+                    ? `<div class="mt-2 text-xs text-red-300 bg-red-950/50 border border-red-900/60 rounded p-2 font-mono break-all">${escapeHTML(s.last_job_errors.join(' | '))}</div>`
+                    : '';
+                return `
+                <div class="bg-gray-900 border border-gray-700 rounded p-3">
+                    <div class="flex justify-between items-center">
+                        <div>
+                            <span class="font-bold text-white">${escapeHTML(s.name)}</span>
+                            <span class="ml-2 text-gray-400">target: <code class="text-teal-300">${escapeHTML(s.target_tag || 'all')}</code></span>
+                            ${progressText}
+                        </div>
+                        <span class="px-2 py-0.5 rounded text-xs font-semibold ${s.status === 'deployed' ? 'bg-green-900/60 text-green-300' : (s.status === 'failed' ? 'bg-red-900/60 text-red-300' : (s.status === 'deploying' ? 'bg-blue-900/60 text-blue-300' : 'bg-gray-700 text-gray-300'))}">${escapeHTML(s.status || 'pending')}</span>
                     </div>
-                    <span class="px-2 py-0.5 rounded text-xs font-semibold ${s.status === 'deployed' ? 'bg-green-900/60 text-green-300' : (s.status === 'failed' ? 'bg-red-900/60 text-red-300' : (s.status === 'deploying' ? 'bg-blue-900/60 text-blue-300' : 'bg-gray-700 text-gray-300'))}">${escapeHTML(s.status || 'pending')}</span>
+                    ${errorsHTML}
                 </div>
-            `).join('');
+            `;
+            }).join('');
         }
 
         document.getElementById('stack-deploy-btn')?.addEventListener('click', async () => {
@@ -1287,6 +1297,8 @@
                             fetchComposeStacks();
                             return;
                         }
+                        if (statusEl) statusEl.textContent = 'Deployment is still running in the background; refresh the stack list to check latest status.';
+                        fetchComposeStacks();
                     };
                     pollJob();
                 } else {

@@ -75,23 +75,23 @@ type ptyTicket struct {
 }
 
 type ControlPlane struct {
-	store            *store.Store
-	issuer           acme.Issuer
-	breaker          *circuit.Registry
-	breakerOnce      sync.Once
-	renewingCerts    sync.Map
-	sessions         sync.Map // key: nodeID (string), value: *yamux.Session
-	agentClients     sync.Map // key: nodeID (string), value: *http.Client (reused per session)
-	metricsCache     sync.Map // key: nodeID (string), value: protocol.NodeMetrics
-	lastHistoryWrite sync.Map // key: nodeID (string), value: int64 (unix timestamp)
-	lastOnlineState  sync.Map // key: nodeID (string), value: bool
+	store             *store.Store
+	issuer            acme.Issuer
+	breaker           *circuit.Registry
+	breakerOnce       sync.Once
+	renewingCerts     sync.Map
+	sessions          sync.Map // key: nodeID (string), value: *yamux.Session
+	agentClients      sync.Map // key: nodeID (string), value: *http.Client (reused per session)
+	metricsCache      sync.Map // key: nodeID (string), value: protocol.NodeMetrics
+	lastHistoryWrite  sync.Map // key: nodeID (string), value: int64 (unix timestamp)
+	lastOnlineState   sync.Map // key: nodeID (string), value: bool
 	lastCaddySync     sync.Map // key: nodeID (string), value: int64 (unix timestamp)
 	caddySyncInFlight sync.Map // key: nodeID (string), value: bool
-	authAttempts     sync.Map // key: client IP (string), value: *authAttempt
-	ptyTickets       sync.Map // key: ticket (string), value: ptyTicket
-	notionAPIKey     string
-	notionDBID       string
-	notionBaseURL    string
+	authAttempts      sync.Map // key: client IP (string), value: *authAttempt
+	ptyTickets        sync.Map // key: ticket (string), value: ptyTicket
+	notionAPIKey      string
+	notionDBID        string
+	notionBaseURL     string
 }
 
 type authAttempt struct {
@@ -1831,7 +1831,7 @@ func (cp *ControlPlane) runComposeDeployJob(jobID, stackID, name, yamlContent st
 
 			var errStr string
 			var okNode bool
-			client, err := cp.newAgentClientWithTimeout(n.ID, 10*time.Minute)
+			client, err := cp.newAgentClientWithTimeout(n.ID, 11*time.Minute)
 			if err != nil {
 				errStr = fmt.Sprintf("%s: node offline (%v)", n.Hostname, err)
 			} else {
@@ -1885,6 +1885,15 @@ func (cp *ControlPlane) handleCreateStack(w http.ResponseWriter, r *http.Request
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, err.Error(), 400)
+		return
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Name == "" {
+		http.Error(w, "stack name is required", http.StatusBadRequest)
+		return
+	}
+	if running, err := cp.store.HasRunningComposeJobByName(req.Name); err == nil && running {
+		http.Error(w, "a deployment for stack "+req.Name+" is already running", http.StatusConflict)
 		return
 	}
 	id, err := cp.store.CreateComposeStack(req.Name, req.TargetTag, req.YAMLContent)
@@ -1991,8 +2000,12 @@ func (cp *ControlPlane) handleNodeKeepalive(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "invalid keepalive payload: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	if req.Enabled && req.TargetCPUPercent <= 0 {
-		req.TargetCPUPercent = 20
+	if req.Enabled {
+		if req.TargetCPUPercent <= 0 {
+			req.TargetCPUPercent = 20
+		} else if req.TargetCPUPercent > 95 {
+			req.TargetCPUPercent = 95
+		}
 	}
 
 	client, err := cp.newAgentClient(nodeID)
