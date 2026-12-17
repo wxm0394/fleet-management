@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"fleet-panel/internal/acme"
+	"fleet-panel/internal/alerts"
 	"fleet-panel/internal/circuit"
 	"fleet-panel/internal/pve"
 	"fleet-panel/internal/store"
@@ -97,6 +98,14 @@ type ControlPlane struct {
 	notionBaseURL     string
 	agentAMD64Path    string
 	agentARM64Path    string
+	trustProxy        bool
+	alertDispatcher   *alerts.Dispatcher
+	alertBreachSince  sync.Map // key: ruleID:targetID, value: time.Time
+	ptySlotsMu        sync.Mutex
+	ptySlots          map[string]int
+	ptyActiveTotal    int
+	maxPTYPerNode     int
+	maxPTYGlobal      int
 }
 
 type authAttempt struct {
@@ -384,18 +393,21 @@ func main() {
 	}
 
 	cp := &ControlPlane{
-		agentAMD64Path: *agentAMD64,
-		agentARM64Path: *agentARM64,
-		store:          db,
-		issuer:         acme.NewDefaultIssuer(),
-		notionAPIKey:   notionAPIKey,
-		notionDBID:     notionDBID,
+		agentAMD64Path:  *agentAMD64,
+		agentARM64Path:  *agentARM64,
+		store:           db,
+		issuer:          acme.NewDefaultIssuer(),
+		notionAPIKey:    notionAPIKey,
+		notionDBID:      notionDBID,
+		trustProxy:      trustProxy,
+		alertDispatcher: alerts.NewDispatcher(),
 	}
 
 	go startMetricsCollector(cp)
 	go startFailoverInspector(cp)
 	go startCertRenewalInspector(cp)
 	go startAuthAttemptCleaner(cp)
+	go startAlertInspector(cp)
 
 	log.Println("====================================================")
 	if generatedAdminPass {
@@ -477,6 +489,13 @@ func main() {
 	mux.HandleFunc("POST /api/v1/stacks", cp.handleCreateStack)
 	mux.HandleFunc("GET /api/v1/stacks/jobs/{id}", cp.handleGetComposeJob)
 	mux.HandleFunc("POST /api/v1/nodes/{id}/keepalive", cp.handleNodeKeepalive)
+	mux.HandleFunc("/api/v1/alerts/channels", cp.handleAlertChannels)
+	mux.HandleFunc("DELETE /api/v1/alerts/channels/{id}", cp.handleDeleteAlertChannel)
+	mux.HandleFunc("POST /api/v1/alerts/channels/{id}/test", cp.handleTestAlertChannel)
+	mux.HandleFunc("/api/v1/alerts/rules", cp.handleAlertRules)
+	mux.HandleFunc("DELETE /api/v1/alerts/rules/{id}", cp.handleDeleteAlertRule)
+	mux.HandleFunc("GET /api/v1/alerts/events", cp.handleListAlertEvents)
+	mux.HandleFunc("GET /api/v1/audit-logs", cp.handleListAuditLogs)
 
 	handler := securityHeadersMiddleware(adminAuthMiddleware(cp, adminPass, trustProxy, mux))
 
@@ -1571,6 +1590,7 @@ func (cp *ControlPlane) handleDeleteNode(w http.ResponseWriter, r *http.Request)
 	cp.lastHistoryWrite.Delete(nodeID)
 	cp.lastCaddySync.Delete(nodeID)
 	cp.lastOnlineState.Delete(nodeID)
+	cp.recordAudit(r, "node_delete", nodeID, "", "", "ok")
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]string{"deleted": nodeID})
 }
@@ -1639,12 +1659,21 @@ func (cp *ControlPlane) handleNodeMetrics(w http.ResponseWriter, r *http.Request
 }
 
 func (cp *ControlPlane) handleNodeExec(w http.ResponseWriter, r *http.Request) {
-	c, err := cp.newAgentClientWithTimeout(r.PathValue("id"), 5*time.Minute)
+	nodeID := r.PathValue("id")
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	var execReq protocol.ExecRequest
+	_ = json.Unmarshal(body, &execReq)
+	cmdSummary := strings.TrimSpace(execReq.Command)
+	if len(cmdSummary) > 200 {
+		cmdSummary = cmdSummary[:200] + "..."
+	}
+
+	c, err := cp.newAgentClientWithTimeout(nodeID, 5*time.Minute)
 	if err != nil {
+		cp.recordAudit(r, "exec", nodeID, "", cmdSummary, "error")
 		http.Error(w, "node offline", 503)
 		return
 	}
-	body, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, "http://agent/rpc/exec", bytes.NewReader(body))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -1653,10 +1682,16 @@ func (cp *ControlPlane) handleNodeExec(w http.ResponseWriter, r *http.Request) {
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.Do(req)
 	if err != nil {
+		cp.recordAudit(r, "exec", nodeID, "", cmdSummary, "error")
 		http.Error(w, err.Error(), 502)
 		return
 	}
 	defer resp.Body.Close()
+	status := "ok"
+	if resp.StatusCode >= 400 {
+		status = "error"
+	}
+	cp.recordAudit(r, "exec", nodeID, "", cmdSummary, status)
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = io.Copy(w, io.LimitReader(resp.Body, 4<<20))
 }
@@ -1690,6 +1725,17 @@ func (cp *ControlPlane) handleNodePTY(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "node offline", 503)
 		return
 	}
+	if allowed, reason := cp.acquirePTYSlot(nodeID); !allowed {
+		cp.recordAudit(r, "pty_rejected", nodeID, "", reason, "rejected")
+		http.Error(w, "Too Many PTY Sessions: "+reason, http.StatusTooManyRequests)
+		return
+	}
+	startedAt := time.Now()
+	cp.recordAudit(r, "pty_open", nodeID, "", "", "ok")
+	defer func() {
+		cp.releasePTYSlot(nodeID)
+		cp.recordAudit(r, "pty_close", nodeID, "", fmt.Sprintf("duration=%s", time.Since(startedAt).Round(time.Second)), "ok")
+	}()
 	session := val.(*yamux.Session)
 
 	proxy := &httputil.ReverseProxy{
@@ -2159,6 +2205,7 @@ func (cp *ControlPlane) handleNodeKeepalive(w http.ResponseWriter, r *http.Reque
 		if err := cp.store.UpdateNodeKeepalive(nodeID, req.Enabled, int(req.TargetCPUPercent)); err != nil {
 			log.Printf("[WARN] Failed to persist keepalive state for node %s: %v", nodeID, err)
 		}
+		cp.recordAudit(r, "keepalive_update", nodeID, "", fmt.Sprintf("enabled=%v cpu=%.0f%%", req.Enabled, req.TargetCPUPercent), "ok")
 	}
 
 	w.Header().Set("Content-Type", "application/json")

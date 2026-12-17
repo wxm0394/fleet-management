@@ -59,6 +59,7 @@
             <button id="tab-pve" class="tab-btn border-b-2 border-transparent text-gray-400 hover:text-gray-200 font-medium pb-2 px-1">Proxmox VE</button>
             <button id="tab-stacks" class="tab-btn border-b-2 border-transparent text-gray-400 hover:text-gray-200 font-medium pb-2 px-1">Docker Compose</button>
             <button id="tab-free-resources" class="tab-btn border-b-2 border-transparent text-gray-400 hover:text-gray-200 font-medium pb-2 px-1">Free Resources</button>
+            <button id="tab-alerts" class="tab-btn border-b-2 border-transparent text-gray-400 hover:text-gray-200 font-medium pb-2 px-1">Alerts &amp; Audit</button>
         </div>
 
         <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 py-2" id="nodes-container"></div>
@@ -431,6 +432,95 @@
         </div>
     </div>
 
+    <!-- Alerts & Audit Modal -->
+    <div id="alerts-modal" class="hidden fixed inset-0 bg-black/80 flex items-center justify-center p-4 z-50">
+        <div class="bg-gray-900 border border-gray-700 rounded-xl w-full max-w-6xl max-h-[90vh] flex flex-col overflow-hidden shadow-2xl">
+            <div class="flex items-center justify-between px-6 py-4 bg-gray-800 border-b border-gray-700">
+                <h2 class="text-lg font-bold text-white">Alerts &amp; Audit Logs</h2>
+                <button id="close-alerts-modal" onclick="closeAllModals()" class="text-gray-400 hover:text-white text-xl leading-none">&times;</button>
+            </div>
+            <div class="p-6 overflow-y-auto space-y-6">
+                <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                    <!-- Notification Channels -->
+                    <div class="bg-gray-800/60 border border-gray-700 rounded-lg p-4 space-y-3">
+                        <h3 class="text-sm font-semibold text-blue-300 uppercase tracking-wider">Notification Channels</h3>
+                        <form id="alert-channel-form" class="space-y-2 text-sm">
+                            <div class="grid grid-cols-2 gap-2">
+                                <input id="alert-ch-name" type="text" placeholder="Channel name" class="bg-gray-900 border border-gray-700 rounded px-3 py-1.5 text-white" required>
+                                <select id="alert-ch-type" class="bg-gray-900 border border-gray-700 rounded px-3 py-1.5 text-white">
+                                    <option value="webhook">Webhook (JSON)</option>
+                                    <option value="discord">Discord Webhook</option>
+                                    <option value="telegram">Telegram Bot</option>
+                                </select>
+                            </div>
+                            <input id="alert-ch-url" type="text" placeholder="Webhook URL (https://...)" class="w-full bg-gray-900 border border-gray-700 rounded px-3 py-1.5 text-white">
+                            <div id="alert-ch-tg-fields" class="hidden grid grid-cols-2 gap-2">
+                                <input id="alert-ch-tg-token" type="password" placeholder="Telegram Bot Token" class="bg-gray-900 border border-gray-700 rounded px-3 py-1.5 text-white">
+                                <input id="alert-ch-tg-chat" type="text" placeholder="Telegram Chat ID" class="bg-gray-900 border border-gray-700 rounded px-3 py-1.5 text-white">
+                            </div>
+                            <button type="submit" class="bg-blue-600 hover:bg-blue-500 text-white px-3 py-1.5 rounded text-xs font-medium">Add Channel</button>
+                        </form>
+                        <div id="alert-channels-list" class="space-y-2 text-xs"></div>
+                    </div>
+
+                    <!-- Alert Rules -->
+                    <div class="bg-gray-800/60 border border-gray-700 rounded-lg p-4 space-y-3">
+                        <h3 class="text-sm font-semibold text-amber-300 uppercase tracking-wider">Alert Rules</h3>
+                        <form id="alert-rule-form" class="space-y-2 text-sm">
+                            <div class="grid grid-cols-2 gap-2">
+                                <input id="alert-rule-name" type="text" placeholder="Rule name (e.g. High CPU)" class="bg-gray-900 border border-gray-700 rounded px-3 py-1.5 text-white" required>
+                                <select id="alert-rule-metric" class="bg-gray-900 border border-gray-700 rounded px-3 py-1.5 text-white">
+                                    <option value="node_offline">Node Offline</option>
+                                    <option value="cpu_percent">CPU % &gt;=</option>
+                                    <option value="mem_percent">Memory % &gt;=</option>
+                                    <option value="disk_percent">Disk % &gt;=</option>
+                                    <option value="cert_expiry_days">Cert Expiry Days &lt;=</option>
+                                    <option value="resource_expiry_days">Free Resource Days &lt;=</option>
+                                </select>
+                            </div>
+                            <div class="grid grid-cols-3 gap-2">
+                                <input id="alert-rule-threshold" type="number" step="1" value="85" placeholder="Threshold" class="bg-gray-900 border border-gray-700 rounded px-3 py-1.5 text-white">
+                                <input id="alert-rule-duration" type="number" step="1" value="60" placeholder="Duration (s)" class="bg-gray-900 border border-gray-700 rounded px-3 py-1.5 text-white">
+                                <input id="alert-rule-cooldown" type="number" step="1" value="1800" placeholder="Cooldown (s)" class="bg-gray-900 border border-gray-700 rounded px-3 py-1.5 text-white">
+                            </div>
+                            <button type="submit" class="bg-amber-600 hover:bg-amber-500 text-white px-3 py-1.5 rounded text-xs font-medium">Add Rule</button>
+                        </form>
+                        <div id="alert-rules-list" class="space-y-2 text-xs"></div>
+                    </div>
+                </div>
+
+                <!-- Recent Alert Events -->
+                <div class="bg-gray-800/60 border border-gray-700 rounded-lg p-4">
+                    <div class="flex items-center justify-between mb-2">
+                        <h3 class="text-sm font-semibold text-red-300 uppercase tracking-wider">Recent Alert Events</h3>
+                        <button onclick="fetchAlertsAndAudit()" class="text-xs text-blue-400 hover:underline">Refresh</button>
+                    </div>
+                    <div class="overflow-x-auto">
+                        <table class="w-full text-left text-xs text-gray-300">
+                            <thead class="text-gray-400 border-b border-gray-700">
+                                <tr><th class="py-1.5 pr-3">Time</th><th class="py-1.5 pr-3">Severity</th><th class="py-1.5 pr-3">Target</th><th class="py-1.5 pr-3">Message</th><th class="py-1.5">Notified</th></tr>
+                            </thead>
+                            <tbody id="alert-events-body" class="divide-y divide-gray-800"></tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <!-- Audit Logs -->
+                <div class="bg-gray-800/60 border border-gray-700 rounded-lg p-4">
+                    <h3 class="text-sm font-semibold text-emerald-300 uppercase tracking-wider mb-2">Audit Logs (PTY / Exec / Operations)</h3>
+                    <div class="overflow-x-auto">
+                        <table class="w-full text-left text-xs text-gray-300">
+                            <thead class="text-gray-400 border-b border-gray-700">
+                                <tr><th class="py-1.5 pr-3">Time</th><th class="py-1.5 pr-3">Action</th><th class="py-1.5 pr-3">Actor IP</th><th class="py-1.5 pr-3">Target</th><th class="py-1.5 pr-3">Status</th><th class="py-1.5">Detail</th></tr>
+                            </thead>
+                            <tbody id="audit-logs-body" class="divide-y divide-gray-800"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <script>
         // Admin Key storage and fetch wrapper
         let adminKey = sessionStorage.getItem('adminKey');
@@ -504,7 +594,8 @@
             'routes-modal',
             'pve-modal',
             'stacks-modal',
-            'free-resources-modal'
+            'free-resources-modal',
+            'alerts-modal'
         ];
 
         function activateNodesTabStyle() {
@@ -570,7 +661,8 @@
                     'tab-routes': 'routes-modal',
                     'tab-pve': 'pve-modal',
                     'tab-stacks': 'stacks-modal',
-                    'tab-free-resources': 'free-resources-modal'
+                    'tab-free-resources': 'free-resources-modal',
+                    'tab-alerts': 'alerts-modal'
                 };
                 const targetModalId = tabToModal[btn.id];
                 if (targetModalId) {
@@ -612,6 +704,9 @@
                     document.getElementById('free-resources-modal').classList.remove('hidden');
                     fetchNotionConfig();
                     fetchFreeResources();
+                } else if (btn.id === 'tab-alerts') {
+                    document.getElementById('alerts-modal').classList.remove('hidden');
+                    fetchAlertsAndAudit();
                 }
             });
         });
@@ -1564,6 +1659,178 @@
             const { pveNode, pveType, pveVmid, pveAction } = btn.dataset;
             if (pveNode && pveType && pveVmid && pveAction) {
                 pveGuestAction(pveNode, pveType, Number(pveVmid), pveAction);
+            }
+        });
+
+
+        // Alerts & Audit UI
+        document.getElementById('alert-ch-type')?.addEventListener('change', (e) => {
+            const isTg = e.target.value === 'telegram';
+            document.getElementById('alert-ch-url')?.classList.toggle('hidden', isTg);
+            document.getElementById('alert-ch-tg-fields')?.classList.toggle('hidden', !isTg);
+        });
+
+        async function fetchAlertsAndAudit() {
+            try {
+                const [chRes, ruleRes, evRes, audRes] = await Promise.all([
+                    apiFetch('/api/v1/alerts/channels'),
+                    apiFetch('/api/v1/alerts/rules'),
+                    apiFetch('/api/v1/alerts/events?limit=50'),
+                    apiFetch('/api/v1/audit-logs?limit=100')
+                ]);
+                if (chRes.ok) renderAlertChannels(await chRes.json());
+                if (ruleRes.ok) renderAlertRules(await ruleRes.json());
+                if (evRes.ok) renderAlertEvents(await evRes.json());
+                if (audRes.ok) renderAuditLogs(await audRes.json());
+            } catch (e) {
+                console.error('Failed to load alerts/audit:', e);
+            }
+        }
+
+        function renderAlertChannels(channels) {
+            const el = document.getElementById('alert-channels-list');
+            if (!el) return;
+            if (!channels || channels.length === 0) {
+                el.innerHTML = '<div class="text-gray-500">No alert channels configured.</div>';
+                return;
+            }
+            el.innerHTML = channels.map(ch => `
+                <div class="flex items-center justify-between bg-gray-900/70 border border-gray-700 rounded px-3 py-2">
+                    <div>
+                        <span class="font-medium text-white">${escapeHTML(ch.name)}</span>
+                        <span class="ml-2 px-1.5 py-0.5 rounded bg-gray-700 text-gray-300 uppercase text-[10px]">${escapeHTML(ch.type)}</span>
+                    </div>
+                    <div class="flex items-center gap-2">
+                        <button data-test-channel="${escapeHTML(ch.id)}" class="text-blue-400 hover:underline">Test</button>
+                        <button data-del-channel="${escapeHTML(ch.id)}" class="text-red-400 hover:underline">Delete</button>
+                    </div>
+                </div>
+            `).join('');
+        }
+
+        function renderAlertRules(rules) {
+            const el = document.getElementById('alert-rules-list');
+            if (!el) return;
+            if (!rules || rules.length === 0) {
+                el.innerHTML = '<div class="text-gray-500">No alert rules configured.</div>';
+                return;
+            }
+            el.innerHTML = rules.map(r => `
+                <div class="flex items-center justify-between bg-gray-900/70 border border-gray-700 rounded px-3 py-2">
+                    <div>
+                        <span class="font-medium text-white">${escapeHTML(r.name)}</span>
+                        <span class="ml-2 text-gray-400">${escapeHTML(r.metric)} (${Number(r.threshold)}, ${Number(r.duration_sec)}s / cd ${Number(r.cooldown_sec)}s)</span>
+                    </div>
+                    <button data-del-rule="${escapeHTML(r.id)}" class="text-red-400 hover:underline">Delete</button>
+                </div>
+            `).join('');
+        }
+
+        function renderAlertEvents(events) {
+            const body = document.getElementById('alert-events-body');
+            if (!body) return;
+            if (!events || events.length === 0) {
+                body.innerHTML = '<tr><td colspan="5" class="py-3 text-gray-500">No alert events yet.</td></tr>';
+                return;
+            }
+            body.innerHTML = events.map(ev => `
+                <tr>
+                    <td class="py-1.5 pr-3 whitespace-nowrap text-gray-400">${escapeHTML(new Date(ev.created_at * 1000).toLocaleString())}</td>
+                    <td class="py-1.5 pr-3"><span class="px-1.5 py-0.5 rounded ${ev.severity === 'critical' ? 'bg-red-900 text-red-200' : 'bg-amber-900 text-amber-200'}">${escapeHTML(ev.severity)}</span></td>
+                    <td class="py-1.5 pr-3">${escapeHTML(ev.target_name || ev.target_id)}</td>
+                    <td class="py-1.5 pr-3">${escapeHTML(ev.message)}</td>
+                    <td class="py-1.5">${ev.notified ? '<span class="text-emerald-400">Sent</span>' : (ev.notify_error ? '<span class="text-red-400">' + escapeHTML(ev.notify_error) + '</span>' : '<span class="text-gray-500">-</span>')}</td>
+                </tr>
+            `).join('');
+        }
+
+        function renderAuditLogs(logs) {
+            const body = document.getElementById('audit-logs-body');
+            if (!body) return;
+            if (!logs || logs.length === 0) {
+                body.innerHTML = '<tr><td colspan="6" class="py-3 text-gray-500">No audit entries yet.</td></tr>';
+                return;
+            }
+            body.innerHTML = logs.map(l => `
+                <tr>
+                    <td class="py-1.5 pr-3 whitespace-nowrap text-gray-400">${escapeHTML(new Date(l.created_at * 1000).toLocaleString())}</td>
+                    <td class="py-1.5 pr-3 font-mono text-blue-300">${escapeHTML(l.action)}</td>
+                    <td class="py-1.5 pr-3 font-mono">${escapeHTML(l.actor_ip)}</td>
+                    <td class="py-1.5 pr-3 font-mono">${escapeHTML(l.target_name || l.target_id || '-')}</td>
+                    <td class="py-1.5 pr-3"><span class="${l.status === 'ok' ? 'text-emerald-400' : (l.status === 'rejected' ? 'text-amber-400' : 'text-red-400')}">${escapeHTML(l.status)}</span></td>
+                    <td class="py-1.5 font-mono text-gray-400">${escapeHTML(l.detail || '')}</td>
+                </tr>
+            `).join('');
+        }
+
+        document.getElementById('alert-channel-form')?.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const name = document.getElementById('alert-ch-name').value.trim();
+            const type = document.getElementById('alert-ch-type').value;
+            let cfg = {};
+            if (type === 'telegram') {
+                cfg = {
+                    bot_token: document.getElementById('alert-ch-tg-token').value.trim(),
+                    chat_id: document.getElementById('alert-ch-tg-chat').value.trim()
+                };
+            } else {
+                cfg = { url: document.getElementById('alert-ch-url').value.trim() };
+            }
+            const res = await apiFetch('/api/v1/alerts/channels', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ name, type, config_json: JSON.stringify(cfg), enabled: true })
+            });
+            if (!res.ok) {
+                alert('Failed to create channel: ' + await res.text());
+                return;
+            }
+            e.target.reset();
+            fetchAlertsAndAudit();
+        });
+
+        document.getElementById('alert-rule-form')?.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const res = await apiFetch('/api/v1/alerts/rules', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    name: document.getElementById('alert-rule-name').value.trim(),
+                    metric: document.getElementById('alert-rule-metric').value,
+                    threshold: Number(document.getElementById('alert-rule-threshold').value || 0),
+                    duration_sec: Number(document.getElementById('alert-rule-duration').value || 0),
+                    cooldown_sec: Number(document.getElementById('alert-rule-cooldown').value || 1800),
+                    enabled: true
+                })
+            });
+            if (!res.ok) {
+                alert('Failed to create rule: ' + await res.text());
+                return;
+            }
+            e.target.reset();
+            fetchAlertsAndAudit();
+        });
+
+        document.getElementById('alert-channels-list')?.addEventListener('click', async (e) => {
+            const testBtn = e.target.closest('[data-test-channel]');
+            if (testBtn) {
+                const res = await apiFetch(`/api/v1/alerts/channels/${encodeURIComponent(testBtn.dataset.testChannel)}/test`, { method: 'POST' });
+                alert(res.ok ? 'Test alert delivered!' : ('Test failed: ' + await res.text()));
+                fetchAlertsAndAudit();
+                return;
+            }
+            const delBtn = e.target.closest('[data-del-channel]');
+            if (delBtn && confirm('Delete this alert channel?')) {
+                await apiFetch(`/api/v1/alerts/channels/${encodeURIComponent(delBtn.dataset.delChannel)}`, { method: 'DELETE' });
+                fetchAlertsAndAudit();
+            }
+        });
+
+        document.getElementById('alert-rules-list')?.addEventListener('click', async (e) => {
+            const delBtn = e.target.closest('[data-del-rule]');
+            if (delBtn && confirm('Delete this alert rule?')) {
+                await apiFetch(`/api/v1/alerts/rules/${encodeURIComponent(delBtn.dataset.delRule)}`, { method: 'DELETE' });
+                fetchAlertsAndAudit();
             }
         });
 
