@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,270 +13,498 @@ import (
 	"fleet-panel/pkg/protocol"
 )
 
-// newStrictMockCaddy simulates real Caddy Admin API semantics:
-// - PUT on an existing key returns 409 Conflict (strict create)
-// - POST on an object key creates or replaces
-// - PATCH replaces an existing key (404 if missing)
-// - Rejects duplicate listen ports (:443/:80) across servers with 400 Bad Request
-func newStrictMockCaddy(t *testing.T, initialServers map[string]map[string]any, initialLoadPEM []map[string]any) (*httptest.Server, *sync.Mutex, *map[string]map[string]any, *[]map[string]any) {
+// newStrictMockCaddy simulates real Caddy Admin API semantics (admin.go & caddy.go:305):
+// - GET on missing intermediate path returns 400 Bad Request
+// - GET on missing leaf key returns 200 OK with body "null" (admin.go:1303-1304)
+// - PUT auto-creates missing intermediate maps (admin.go:1355), and returns 409 Conflict if leaf key already exists
+// - POST does NOT auto-create missing intermediate maps (returns 400 if parent missing), creates or replaces leaf key
+// - PATCH returns 400 if parent missing, 404 Not Found if leaf key is missing/nil (admin.go:1333-1337)
+// - Rejects duplicate listen ports across servers (400) and duplicate @id across all routes in all servers (400, caddy.go:305)
+func newStrictMockCaddy(t *testing.T, initialConfig map[string]any) (*httptest.Server, *sync.Mutex, *map[string]any) {
 	t.Helper()
 	var mu sync.Mutex
-	servers := initialServers
-	loadPEM := initialLoadPEM
-	hasLoadPEM := initialLoadPEM != nil
+	cfg := deepCopyMap(initialConfig)
 
-	hasPortConflict := func(newName string, newSrv map[string]any) bool {
-		newPorts := map[string]bool{}
-		if raw, ok := newSrv["listen"].([]any); ok {
-			for _, p := range raw {
-				if ps, ok := p.(string); ok {
-					newPorts[ps] = true
-				}
-			}
+	validateConfig := func(candidate map[string]any) error {
+		apps, _ := candidate["apps"].(map[string]any)
+		if apps == nil {
+			return nil
 		}
-		for name, srv := range servers {
-			if name == newName {
+		httpApp, _ := apps["http"].(map[string]any)
+		if httpApp == nil {
+			return nil
+		}
+		servers, _ := httpApp["servers"].(map[string]any)
+		if servers == nil {
+			return nil
+		}
+		usedPorts := make(map[string]string)
+		usedIDs := make(map[string]string)
+		for srvName, rawSrv := range servers {
+			srv, _ := rawSrv.(map[string]any)
+			if srv == nil {
 				continue
 			}
-			if raw, ok := srv["listen"].([]any); ok {
-				for _, p := range raw {
-					if ps, ok := p.(string); ok && newPorts[ps] {
-						return true
+			if listens, ok := srv["listen"].([]any); ok {
+				for _, l := range listens {
+					addr, _ := l.(string)
+					if prev, exists := usedPorts[addr]; exists && prev != srvName {
+						return fmt.Errorf("listen port conflict on %s between %s and %s", addr, prev, srvName)
+					}
+					usedPorts[addr] = srvName
+				}
+			}
+			if routes, ok := srv["routes"].([]any); ok {
+				for _, r := range routes {
+					rm, _ := r.(map[string]any)
+					if rm == nil {
+						continue
+					}
+					if id, _ := rm["@id"].(string); id != "" {
+						if prev, exists := usedIDs[id]; exists {
+							return fmt.Errorf("duplicate ID %q (already in %s, also in %s)", id, prev, srvName)
+						}
+						usedIDs[id] = srvName
 					}
 				}
 			}
 		}
-		return false
+		return nil
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
-		switch {
-		case r.URL.Path == "/load":
+
+		if r.URL.Path == "/load" {
 			http.Error(w, "full /load must not be used", http.StatusBadRequest)
-		case r.Method == http.MethodGet && r.URL.Path == "/config/apps/http/servers":
-			_ = json.NewEncoder(w).Encode(servers)
-		case strings.HasPrefix(r.URL.Path, "/config/apps/http/servers/") && strings.HasSuffix(r.URL.Path, "/routes"):
-			srvName := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/config/apps/http/servers/"), "/routes")
-			target, ok := servers[srvName]
-			if !ok {
-				http.Error(w, "server not found", http.StatusNotFound)
-				return
-			}
-			_, hadRoutes := target["routes"]
-			if r.Method == http.MethodPut && hadRoutes {
-				http.Error(w, "key already exists", http.StatusConflict)
-				return
-			}
-			if r.Method == http.MethodPatch && !hadRoutes {
-				http.Error(w, "key does not exist", http.StatusNotFound)
-				return
-			}
-			var routes []any
-			_ = json.NewDecoder(r.Body).Decode(&routes)
-			target["routes"] = routes
-			w.WriteHeader(http.StatusOK)
-		case r.URL.Path == "/config/apps/http/servers/fleet_srv":
-			switch r.Method {
-			case http.MethodPut:
-				if _, exists := servers["fleet_srv"]; exists {
-					http.Error(w, "key already exists", http.StatusConflict)
-					return
-				}
-				var cfg map[string]any
-				_ = json.NewDecoder(r.Body).Decode(&cfg)
-				if hasPortConflict("fleet_srv", cfg) {
-					http.Error(w, "listen port conflict", http.StatusBadRequest)
-					return
-				}
-				servers["fleet_srv"] = cfg
-				w.WriteHeader(http.StatusOK)
-			case http.MethodPost:
-				var cfg map[string]any
-				_ = json.NewDecoder(r.Body).Decode(&cfg)
-				if hasPortConflict("fleet_srv", cfg) {
-					http.Error(w, "listen port conflict", http.StatusBadRequest)
-					return
-				}
-				servers["fleet_srv"] = cfg
-				w.WriteHeader(http.StatusOK)
-			case http.MethodDelete:
-				if _, ok := servers["fleet_srv"]; !ok {
-					w.WriteHeader(http.StatusNotFound)
-					return
-				}
-				delete(servers, "fleet_srv")
-				w.WriteHeader(http.StatusOK)
-			default:
-				w.WriteHeader(http.StatusMethodNotAllowed)
-			}
-		case r.Method == http.MethodGet && r.URL.Path == "/config/apps/tls/certificates":
-			_ = json.NewEncoder(w).Encode(map[string]any{"load_pem": loadPEM})
-		case r.URL.Path == "/config/apps/tls/certificates/load_pem":
-			switch r.Method {
-			case http.MethodGet:
-				if !hasLoadPEM {
-					w.WriteHeader(http.StatusNotFound)
-					return
-				}
-				_ = json.NewEncoder(w).Encode(loadPEM)
-			case http.MethodPut:
-				if hasLoadPEM {
-					http.Error(w, "load_pem already exists", http.StatusConflict)
-					return
-				}
-				var certs []map[string]any
-				_ = json.NewDecoder(r.Body).Decode(&certs)
-				loadPEM = certs
-				hasLoadPEM = true
-				w.WriteHeader(http.StatusOK)
-			case http.MethodPatch:
-				if !hasLoadPEM {
-					http.Error(w, "load_pem does not exist", http.StatusNotFound)
-					return
-				}
-				var certs []map[string]any
-				_ = json.NewDecoder(r.Body).Decode(&certs)
-				loadPEM = certs
-				w.WriteHeader(http.StatusOK)
-			default:
-				w.WriteHeader(http.StatusMethodNotAllowed)
-			}
-		default:
+			return
+		}
+		if !strings.HasPrefix(r.URL.Path, "/config/") {
 			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+
+		rel := strings.Trim(strings.TrimPrefix(r.URL.Path, "/config/"), "/")
+		parts := strings.Split(rel, "/")
+		if len(parts) == 0 || parts[0] == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+
+		switch r.Method {
+		case http.MethodGet:
+			cur := cfg
+			for i := 0; i < len(parts)-1; i++ {
+				next, ok := cur[parts[i]].(map[string]any)
+				if !ok {
+					http.Error(w, "invalid traversal path: "+parts[i], http.StatusBadRequest)
+					return
+				}
+				cur = next
+			}
+			val, exists := cur[parts[len(parts)-1]]
+			if !exists || val == nil {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte("null\n"))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(val)
+
+		case http.MethodPut:
+			var incoming any
+			if err := json.NewDecoder(r.Body).Decode(&incoming); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			candidate := deepCopyMap(cfg)
+			cur := candidate
+			for i := 0; i < len(parts)-1; i++ {
+				next, ok := cur[parts[i]].(map[string]any)
+				if !ok {
+					next = map[string]any{}
+					cur[parts[i]] = next
+				}
+				cur = next
+			}
+			leaf := parts[len(parts)-1]
+			if existing, exists := cur[leaf]; exists && existing != nil {
+				http.Error(w, "key already exists: "+leaf, http.StatusConflict)
+				return
+			}
+			cur[leaf] = incoming
+			if err := validateConfig(candidate); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			cfg = candidate
+			w.WriteHeader(http.StatusOK)
+
+		case http.MethodPost:
+			var incoming any
+			if err := json.NewDecoder(r.Body).Decode(&incoming); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			candidate := deepCopyMap(cfg)
+			cur := candidate
+			for i := 0; i < len(parts)-1; i++ {
+				next, ok := cur[parts[i]].(map[string]any)
+				if !ok {
+					http.Error(w, "invalid traversal path for POST: "+parts[i], http.StatusBadRequest)
+					return
+				}
+				cur = next
+			}
+			cur[parts[len(parts)-1]] = incoming
+			if err := validateConfig(candidate); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			cfg = candidate
+			w.WriteHeader(http.StatusOK)
+
+		case http.MethodPatch:
+			var incoming any
+			if err := json.NewDecoder(r.Body).Decode(&incoming); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			candidate := deepCopyMap(cfg)
+			cur := candidate
+			for i := 0; i < len(parts)-1; i++ {
+				next, ok := cur[parts[i]].(map[string]any)
+				if !ok {
+					http.Error(w, "invalid traversal path for PATCH: "+parts[i], http.StatusBadRequest)
+					return
+				}
+				cur = next
+			}
+			leaf := parts[len(parts)-1]
+			if existing, exists := cur[leaf]; !exists || existing == nil {
+				http.Error(w, "key does not exist for PATCH: "+leaf, http.StatusNotFound)
+				return
+			}
+			cur[leaf] = incoming
+			if err := validateConfig(candidate); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			cfg = candidate
+			w.WriteHeader(http.StatusOK)
+
+		case http.MethodDelete:
+			candidate := deepCopyMap(cfg)
+			cur := candidate
+			for i := 0; i < len(parts)-1; i++ {
+				next, ok := cur[parts[i]].(map[string]any)
+				if !ok {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				cur = next
+			}
+			leaf := parts[len(parts)-1]
+			if _, exists := cur[leaf]; !exists {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			delete(cur, leaf)
+			cfg = candidate
+			w.WriteHeader(http.StatusOK)
+
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
 		}
 	}))
-	return srv, &mu, &servers, &loadPEM
+	return srv, &mu, &cfg
 }
 
-func TestAgentCaddyIncrementalSyncStandaloneRepeatedAndCleanup(t *testing.T) {
-	initialServers := map[string]map[string]any{
-		"srv0": {"listen": []any{":8080"}, "routes": []any{}},
+func deepCopyMap(src map[string]any) map[string]any {
+	if src == nil {
+		return map[string]any{}
 	}
-	mockCaddy, mu, servers, loadPEM := newStrictMockCaddy(t, initialServers, nil)
+	b, _ := json.Marshal(src)
+	var out map[string]any
+	_ = json.Unmarshal(b, &out)
+	if out == nil {
+		return map[string]any{}
+	}
+	return out
+}
+
+func sendCaddySync(t *testing.T, payload protocol.CaddySyncPayload) protocol.CaddySyncResponse {
+	t.Helper()
+	b, _ := json.Marshal(payload)
+	rec := httptest.NewRecorder()
+	handleCaddySync(rec, httptest.NewRequest(http.MethodPost, "/rpc/caddy/sync", bytes.NewReader(b)))
+	var res protocol.CaddySyncResponse
+	_ = json.NewDecoder(rec.Body).Decode(&res)
+	return res
+}
+
+func TestAgentCaddyIncrementalSyncDefaultPort80OnlyCreates443FleetSrv(t *testing.T) {
+	// Default Caddy package Caddyfile: ":80 { file_server }" (catch-all route, no HTTPS)
+	initial := map[string]any{
+		"apps": map[string]any{
+			"http": map[string]any{
+				"servers": map[string]any{
+					"srv0": map[string]any{
+						"listen": []any{":80"},
+						"routes": []any{
+							map[string]any{
+								"handle": []any{map[string]any{"handler": "file_server"}},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	mockCaddy, mu, cfg := newStrictMockCaddy(t, initial)
 	defer mockCaddy.Close()
 
 	origURL := caddyAdminBaseURL
 	caddyAdminBaseURL = mockCaddy.URL
 	defer func() { caddyAdminBaseURL = origURL }()
 
-	// 1st sync: creates fleet_srv (POST) and load_pem (PUT)
-	p1, _ := json.Marshal(protocol.CaddySyncPayload{
+	// 1st sync: must NOT inject into :80-only srv0; must create fleet_srv listening ONLY on :443
+	res1 := sendCaddySync(t, protocol.CaddySyncPayload{
 		Routes:       []protocol.RouteRule{{ID: "r1", Domain: "app1.example.com", Upstream: "127.0.0.1:3001"}},
 		Certificates: []protocol.CertPair{{CertPEM: "CERT1", KeyPEM: "KEY1"}},
 	})
-	rec1 := httptest.NewRecorder()
-	handleCaddySync(rec1, httptest.NewRequest(http.MethodPost, "/rpc/caddy/sync", bytes.NewReader(p1)))
-	var res1 protocol.CaddySyncResponse
-	_ = json.NewDecoder(rec1.Body).Decode(&res1)
 	if !res1.Success {
 		t.Fatalf("1st sync failed: %+v", res1)
 	}
 
-	// 2nd sync: must succeed without 409 Conflict on fleet_srv or load_pem!
-	p2, _ := json.Marshal(protocol.CaddySyncPayload{
+	mu.Lock()
+	servers := (*cfg)["apps"].(map[string]any)["http"].(map[string]any)["servers"].(map[string]any)
+	srv0Routes := servers["srv0"].(map[string]any)["routes"].([]any)
+	fleetSrv, hasFleet := servers["fleet_srv"].(map[string]any)
+	mu.Unlock()
+
+	if len(srv0Routes) != 1 {
+		t.Fatalf("must not inject fleet routes into :80-only srv0, got %d routes", len(srv0Routes))
+	}
+	if !hasFleet {
+		t.Fatal("expected standalone fleet_srv listening on :443")
+	}
+	listens := fleetSrv["listen"].([]any)
+	if len(listens) != 1 || listens[0] != ":443" {
+		t.Fatalf("expected fleet_srv to listen only on [:443] when :80 is occupied, got %v", listens)
+	}
+
+	// 2nd sync (POST update on existing fleet_srv + PATCH update on load_pem)
+	res2 := sendCaddySync(t, protocol.CaddySyncPayload{
 		Routes: []protocol.RouteRule{
 			{ID: "r1", Domain: "app1.example.com", Upstream: "127.0.0.1:3001"},
 			{ID: "r2", Domain: "app2.example.com", Upstream: "127.0.0.1:3002"},
 		},
 		Certificates: []protocol.CertPair{{CertPEM: "CERT2", KeyPEM: "KEY2"}},
 	})
-	rec2 := httptest.NewRecorder()
-	handleCaddySync(rec2, httptest.NewRequest(http.MethodPost, "/rpc/caddy/sync", bytes.NewReader(p2)))
-	var res2 protocol.CaddySyncResponse
-	_ = json.NewDecoder(rec2.Body).Decode(&res2)
 	if !res2.Success {
-		t.Fatalf("2nd sync failed (likely PUT 409 regression): %+v", res2)
+		t.Fatalf("2nd sync failed: %+v", res2)
 	}
 
-	// 3rd sync (0 routes, 0 certs): deletes fleet_srv and cleans fleet-managed certs while keeping srv0
-	p3, _ := json.Marshal(protocol.CaddySyncPayload{})
-	rec3 := httptest.NewRecorder()
-	handleCaddySync(rec3, httptest.NewRequest(http.MethodPost, "/rpc/caddy/sync", bytes.NewReader(p3)))
-	var res3 protocol.CaddySyncResponse
-	_ = json.NewDecoder(rec3.Body).Decode(&res3)
+	// 3rd sync (0 routes, 0 certs): removes fleet_srv & fleet certs while preserving srv0
+	res3 := sendCaddySync(t, protocol.CaddySyncPayload{})
 	if !res3.Success {
 		t.Fatalf("0-route sync failed: %+v", res3)
 	}
 
 	mu.Lock()
-	_, hasSrv0 := (*servers)["srv0"]
-	_, hasFleet := (*servers)["fleet_srv"]
-	certCount := len(*loadPEM)
+	serversAfter := (*cfg)["apps"].(map[string]any)["http"].(map[string]any)["servers"].(map[string]any)
+	_, hasSrv0 := serversAfter["srv0"]
+	_, hasFleetAfter := serversAfter["fleet_srv"]
+	loadPEM := (*cfg)["apps"].(map[string]any)["tls"].(map[string]any)["certificates"].(map[string]any)["load_pem"].([]any)
 	mu.Unlock()
-	if !hasSrv0 || hasFleet || certCount != 0 {
-		t.Fatalf("expected srv0 preserved, fleet_srv deleted, 0 certs; got srv0=%v fleet=%v certs=%d", hasSrv0, hasFleet, certCount)
+	if !hasSrv0 || hasFleetAfter || len(loadPEM) != 0 {
+		t.Fatalf("expected srv0 preserved, fleet_srv deleted, 0 certs; got srv0=%v fleet=%v certs=%d", hasSrv0, hasFleetAfter, len(loadPEM))
 	}
 }
 
-func TestAgentCaddyIncrementalSyncSharesExisting443ServerAndHostCerts(t *testing.T) {
-	initialServers := map[string]map[string]any{
-		"srv0": {
-			"listen": []any{":443", ":80"},
-			"routes": []any{
-				map[string]any{
-					"match": []any{map[string]any{"host": []any{"host-site.example.org"}}},
+func TestAgentCaddyIncrementalSyncDeterministic443PrependsRoutesAndCleansStaleIDs(t *testing.T) {
+	// Multiple servers: srv0 (:443), srv1 (:80 with a stale fleet_route_r1!), srv2 (:443)
+	// Also host has tls.certificates.load_files (NO load_pem -> GET returns 200 null!)
+	initial := map[string]any{
+		"apps": map[string]any{
+			"http": map[string]any{
+				"servers": map[string]any{
+					"srv0": map[string]any{
+						"listen": []any{":443"},
+						"routes": []any{
+							map[string]any{"handle": []any{map[string]any{"handler": "static_response"}}},
+						},
+					},
+					"srv1": map[string]any{
+						"listen": []any{":80"},
+						"routes": []any{
+							map[string]any{"@id": "fleet_route_r1", "match": []any{map[string]any{"host": []any{"old.example.com"}}}},
+							map[string]any{"handle": []any{map[string]any{"handler": "file_server"}}},
+						},
+					},
+					"srv2": map[string]any{
+						"listen": []any{"0.0.0.0:443"},
+						"routes": []any{},
+					},
+				},
+			},
+			"tls": map[string]any{
+				"certificates": map[string]any{
+					"load_files": []any{
+						map[string]any{"certificate": "/etc/ssl/host.crt", "key": "/etc/ssl/host.key"},
+					},
 				},
 			},
 		},
 	}
-	initialCerts := []map[string]any{
-		{"certificate": "HOST_CERT", "key": "HOST_KEY"},
-	}
-	mockCaddy, mu, servers, loadPEM := newStrictMockCaddy(t, initialServers, initialCerts)
+	mockCaddy, mu, cfg := newStrictMockCaddy(t, initial)
 	defer mockCaddy.Close()
 
 	origURL := caddyAdminBaseURL
 	caddyAdminBaseURL = mockCaddy.URL
 	defer func() { caddyAdminBaseURL = origURL }()
 
-	// 1. Sync 1 fleet route + 1 fleet cert onto host with existing :443 srv0 and host cert
-	p1, _ := json.Marshal(protocol.CaddySyncPayload{
-		Routes:       []protocol.RouteRule{{ID: "r1", Domain: "fleet.example.com", Upstream: "127.0.0.1:4000"}},
-		Certificates: []protocol.CertPair{{CertPEM: "FLEET_CERT", KeyPEM: "FLEET_KEY"}},
-	})
-	rec1 := httptest.NewRecorder()
-	handleCaddySync(rec1, httptest.NewRequest(http.MethodPost, "/rpc/caddy/sync", bytes.NewReader(p1)))
-	var res1 protocol.CaddySyncResponse
-	_ = json.NewDecoder(rec1.Body).Decode(&res1)
-	if !res1.Success {
-		t.Fatalf("shared-server sync failed: %+v", res1)
+	// Run 10 repeated syncs to verify deterministic srv0 choice, stale @id cleanup in srv1,
+	// prepended fleet route ordering, and load_files preservation when load_pem was null.
+	for i := 0; i < 10; i++ {
+		res := sendCaddySync(t, protocol.CaddySyncPayload{
+			Routes:       []protocol.RouteRule{{ID: "r1", Domain: "fleet.example.com", Upstream: "127.0.0.1:4000"}},
+			Certificates: []protocol.CertPair{{CertPEM: "FLEET_CERT", KeyPEM: "FLEET_KEY"}},
+		})
+		if !res.Success {
+			t.Fatalf("iteration %d failed: %+v", i, res)
+		}
 	}
 
 	mu.Lock()
-	_, hasFleetSrv := (*servers)["fleet_srv"]
-	srv0Routes, _ := (*servers)["srv0"]["routes"].([]any)
-	certsAfterAdd := len(*loadPEM)
+	servers := (*cfg)["apps"].(map[string]any)["http"].(map[string]any)["servers"].(map[string]any)
+	srv0Routes := servers["srv0"].(map[string]any)["routes"].([]any)
+	srv1Routes := servers["srv1"].(map[string]any)["routes"].([]any)
+	srv2Routes := servers["srv2"].(map[string]any)["routes"].([]any)
+	certsMap := (*cfg)["apps"].(map[string]any)["tls"].(map[string]any)["certificates"].(map[string]any)
+	loadFiles := certsMap["load_files"].([]any)
+	loadPEM := certsMap["load_pem"].([]any)
 	mu.Unlock()
-	if hasFleetSrv {
-		t.Fatal("must not create conflicting fleet_srv when srv0 already listens on :443")
-	}
+
 	if len(srv0Routes) != 2 {
-		t.Fatalf("expected 2 routes in srv0 (1 host + 1 fleet), got %d", len(srv0Routes))
+		t.Fatalf("expected 2 routes in srv0, got %d", len(srv0Routes))
 	}
-	if certsAfterAdd != 2 {
-		t.Fatalf("expected 2 certs in load_pem (1 host + 1 fleet), got %d", certsAfterAdd)
+	if srv0Routes[0].(map[string]any)["@id"] != "fleet_route_r1" {
+		t.Fatalf("expected fleet route prepended at index 0 of srv0, got %+v", srv0Routes[0])
+	}
+	if len(srv1Routes) != 1 {
+		t.Fatalf("expected stale fleet_route_r1 cleaned from srv1, got %d routes", len(srv1Routes))
+	}
+	if len(srv2Routes) != 0 {
+		t.Fatalf("expected srv2 untouched, got %d routes", len(srv2Routes))
+	}
+	if len(loadFiles) != 1 || len(loadPEM) != 1 {
+		t.Fatalf("expected load_files preserved (1) and load_pem created (1), got load_files=%d load_pem=%d", len(loadFiles), len(loadPEM))
 	}
 
-	// 2. Sync 0 routes: removes only fleet_route_* and fleet-managed cert, preserving host route & host cert
-	p2, _ := json.Marshal(protocol.CaddySyncPayload{})
-	rec2 := httptest.NewRecorder()
-	handleCaddySync(rec2, httptest.NewRequest(http.MethodPost, "/rpc/caddy/sync", bytes.NewReader(p2)))
-	var res2 protocol.CaddySyncResponse
-	_ = json.NewDecoder(rec2.Body).Decode(&res2)
-	if !res2.Success {
-		t.Fatalf("shared-server 0-route cleanup failed: %+v", res2)
+	// 0-route cleanup removes fleet_route_r1 from srv0 and fleet cert from load_pem
+	resClean := sendCaddySync(t, protocol.CaddySyncPayload{})
+	if !resClean.Success {
+		t.Fatalf("0-route cleanup failed: %+v", resClean)
 	}
-
 	mu.Lock()
-	srv0RoutesAfter, _ := (*servers)["srv0"]["routes"].([]any)
-	certsAfterClean := *loadPEM
+	srv0After := (*cfg)["apps"].(map[string]any)["http"].(map[string]any)["servers"].(map[string]any)["srv0"].(map[string]any)["routes"].([]any)
+	loadPEMAfter := (*cfg)["apps"].(map[string]any)["tls"].(map[string]any)["certificates"].(map[string]any)["load_pem"].([]any)
 	mu.Unlock()
-	if len(srv0RoutesAfter) != 1 {
-		t.Fatalf("expected host route preserved after 0-route cleanup, got %d routes", len(srv0RoutesAfter))
+	if len(srv0After) != 1 || len(loadPEMAfter) != 0 {
+		t.Fatalf("expected host route preserved (1) and load_pem emptied (0), got routes=%d certs=%d", len(srv0After), len(loadPEMAfter))
 	}
-	if len(certsAfterClean) != 1 || certsAfterClean[0]["certificate"] != "HOST_CERT" {
-		t.Fatalf("expected only HOST_CERT preserved in load_pem, got %+v", certsAfterClean)
+}
+
+func TestAgentCaddyIncrementalSyncEmptyConfigAndSiblingPreservation(t *testing.T) {
+	// Case A: Completely empty Caddy config (caddy run without Caddyfile)
+	mockEmpty, muEmpty, cfgEmpty := newStrictMockCaddy(t, map[string]any{})
+	defer mockEmpty.Close()
+
+	origURL := caddyAdminBaseURL
+	caddyAdminBaseURL = mockEmpty.URL
+	defer func() { caddyAdminBaseURL = origURL }()
+
+	res := sendCaddySync(t, protocol.CaddySyncPayload{
+		Routes:       []protocol.RouteRule{{ID: "r1", Domain: "empty.example.com", Upstream: "127.0.0.1:5000"}},
+		Certificates: []protocol.CertPair{{CertPEM: "C1", KeyPEM: "K1"}},
+	})
+	if !res.Success {
+		t.Fatalf("sync on empty Caddy config failed: %+v", res)
+	}
+	muEmpty.Lock()
+	_, hasFleet := (*cfgEmpty)["apps"].(map[string]any)["http"].(map[string]any)["servers"].(map[string]any)["fleet_srv"]
+	muEmpty.Unlock()
+	if !hasFleet {
+		t.Fatal("expected fleet_srv created on empty Caddy config via PUT")
+	}
+
+	// Case B: apps.http exists with sibling http_port but no servers key (GET /servers returns 200 null)
+	mockSibling, muSib, cfgSib := newStrictMockCaddy(t, map[string]any{
+		"apps": map[string]any{
+			"http": map[string]any{
+				"http_port": 8080,
+			},
+		},
+	})
+	defer mockSibling.Close()
+	caddyAdminBaseURL = mockSibling.URL
+
+	resSib := sendCaddySync(t, protocol.CaddySyncPayload{
+		Routes: []protocol.RouteRule{{ID: "r1", Domain: "sib.example.com", Upstream: "127.0.0.1:5001"}},
+	})
+	if !resSib.Success {
+		t.Fatalf("sync with sibling http_port failed: %+v", resSib)
+	}
+	muSib.Lock()
+	httpApp := (*cfgSib)["apps"].(map[string]any)["http"].(map[string]any)
+	httpPort := httpApp["http_port"]
+	muSib.Unlock()
+	if httpPort != float64(8080) {
+		t.Fatalf("expected sibling http_port=8080 preserved, got %v", httpPort)
+	}
+}
+
+func TestAgentCaddyIncrementalSyncConcurrentSerialization(t *testing.T) {
+	initial := map[string]any{
+		"apps": map[string]any{
+			"http": map[string]any{
+				"servers": map[string]any{
+					"srv0": map[string]any{
+						"listen": []any{":443"},
+						"routes": []any{},
+					},
+				},
+			},
+		},
+	}
+	mockCaddy, _, _ := newStrictMockCaddy(t, initial)
+	defer mockCaddy.Close()
+
+	origURL := caddyAdminBaseURL
+	caddyAdminBaseURL = mockCaddy.URL
+	defer func() { caddyAdminBaseURL = origURL }()
+
+	var wg sync.WaitGroup
+	errs := make(chan string, 10)
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			res := sendCaddySync(t, protocol.CaddySyncPayload{
+				Routes:       []protocol.RouteRule{{ID: "r1", Domain: "concurrent.example.com", Upstream: "127.0.0.1:6000"}},
+				Certificates: []protocol.CertPair{{CertPEM: fmt.Sprintf("CERT-%d", idx), KeyPEM: "KEY"}},
+			})
+			if !res.Success {
+				errs <- res.Message
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Fatalf("concurrent Caddy sync failed: %s", msg)
 	}
 }
