@@ -16,18 +16,43 @@ import (
 	"fleet-panel/pkg/protocol"
 )
 
+func writeComposeStackFiles(baseDir, name, yamlContent, envContent string, clearEnv bool) (string, error) {
+	dir := baseDir + "/" + name
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return "", fmt.Errorf("failed to create stack directory: %w", err)
+	}
+	composePath := dir + "/docker-compose.yml"
+	if err := os.WriteFile(composePath, []byte(yamlContent), 0644); err != nil {
+		return "", fmt.Errorf("failed to save docker-compose.yml: %w", err)
+	}
+	envPath := dir + "/.env"
+	if clearEnv {
+		_ = os.Remove(envPath)
+	} else if envContent != "" {
+		if err := os.WriteFile(envPath, []byte(envContent), 0600); err != nil {
+			return "", fmt.Errorf("failed to save .env: %w", err)
+		}
+	}
+	return composePath, nil
+}
+
 func runComposeCmd(ctx context.Context, composePath string, args ...string) ([]byte, error) {
 	v2Args := append([]string{"compose", "-f", composePath}, args...)
 	out, err := exec.CommandContext(ctx, "docker", v2Args...).CombinedOutput()
 	if err == nil {
 		return out, nil
 	}
-	v1Args := append([]string{"-f", composePath}, args...)
-	outLegacy, errLegacy := exec.CommandContext(ctx, "docker-compose", v1Args...).CombinedOutput()
-	if errLegacy == nil {
-		return outLegacy, nil
+	// Only fall back to legacy docker-compose v1 if the binary actually exists in PATH,
+	// so we never mask the real docker compose v2 error with "executable file not found".
+	if legacyPath, lookErr := exec.LookPath("docker-compose"); lookErr == nil {
+		v1Args := append([]string{"-f", composePath}, args...)
+		outLegacy, errLegacy := exec.CommandContext(ctx, legacyPath, v1Args...).CombinedOutput()
+		if errLegacy == nil {
+			return outLegacy, nil
+		}
+		return append(append(out, '\n'), outLegacy...), errLegacy
 	}
-	return append(append(out, '\n'), outLegacy...), errLegacy
+	return out, err
 }
 
 func parseComposePSJSON(raw []byte) []protocol.ComposeServiceStatus {

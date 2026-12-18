@@ -252,3 +252,142 @@ func TestComposeCancelInFlightDeployAndDownLifecycle(t *testing.T) {
 		t.Fatalf("expected 200 on delete stack, got %d: %s", delRec.Code, delRec.Body.String())
 	}
 }
+
+func TestComposeDownReportsOfflineDeployedNodesAndPreservesRecord(t *testing.T) {
+	cp := newTestAlertsControlPlane(t)
+
+	agentMux := http.NewServeMux()
+	agentMux.HandleFunc("POST /rpc/compose/deploy", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(protocol.ComposeDeployResponse{Success: true, Output: "ok"})
+	})
+	nodeID := attachMockComposeAgent(t, cp, "offline-target-host", agentMux)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/stacks", cp.handleCreateStack)
+	mux.HandleFunc("GET /api/v1/stacks/jobs/{id}", cp.handleGetComposeJob)
+	mux.HandleFunc("POST /api/v1/stacks/item/{id}/down", cp.handleStackDown)
+
+	// Deploy while node is online
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/stacks", strings.NewReader(`{"name":"offline-test","target_tag":"all","yaml_content":"services:\n  a:\n    image: alpine\n"}`)))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d", rec.Code)
+	}
+	var start map[string]any
+	_ = json.NewDecoder(rec.Body).Decode(&start)
+	stackID := start["id"].(string)
+	jobID := start["job_id"].(string)
+	for i := 0; i < 40; i++ {
+		jRec := httptest.NewRecorder()
+		mux.ServeHTTP(jRec, httptest.NewRequest(http.MethodGet, "/api/v1/stacks/jobs/"+jobID, nil))
+		var j store.ComposeDeployJobRecord
+		_ = json.NewDecoder(jRec.Body).Decode(&j)
+		if j.Status != "running" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Simulate node going offline AND tag changing
+	cp.sessions.Delete(nodeID)
+	_ = cp.store.UpdateNodeTags(nodeID, `["other-tag"]`)
+
+	// Down with delete_record=true must report offline node and NOT delete stack record
+	downRec := httptest.NewRecorder()
+	mux.ServeHTTP(downRec, httptest.NewRequest(http.MethodPost, "/api/v1/stacks/item/"+stackID+"/down", strings.NewReader(`{"delete_record":true}`)))
+	if downRec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", downRec.Code, downRec.Body.String())
+	}
+	var downResp struct {
+		OK     bool     `json:"ok"`
+		Errors []string `json:"errors"`
+	}
+	_ = json.NewDecoder(downRec.Body).Decode(&downResp)
+	if downResp.OK || len(downResp.Errors) == 0 || !strings.Contains(downResp.Errors[0], "offline-target-host") {
+		t.Fatalf("expected ok=false with offline host error, got %+v", downResp)
+	}
+	if _, err := cp.store.GetComposeStackByID(stackID); err != nil {
+		t.Fatalf("expected stack record to be preserved when offline node failed, got err=%v", err)
+	}
+}
+
+func TestComposeCancelProgressRaceCannotRevertToRunning(t *testing.T) {
+	cp := newTestAlertsControlPlane(t)
+	stackID, jobID, _, err := cp.store.UpsertComposeStackAndCreateJob("race-stack", "all", "v1", "", false, 1)
+	if err != nil {
+		t.Fatalf("UpsertComposeStackAndCreateJob: %v", err)
+	}
+	// Simulate cancel transition
+	if err := cp.store.UpdateComposeDeployJob(jobID, "canceled", 0, nil, []string{"canceled by admin"}); err != nil {
+		t.Fatalf("cancel update: %v", err)
+	}
+	// Simulate stale worker goroutine writing running progress AFTER cancel
+	if err := cp.store.UpdateComposeDeployJob(jobID, "running", 1, []string{"n1"}, nil); err != nil {
+		t.Fatalf("stale progress update: %v", err)
+	}
+	job, err := cp.store.GetComposeDeployJob(jobID)
+	if err != nil {
+		t.Fatalf("GetComposeDeployJob: %v", err)
+	}
+	if job.Status != "canceled" {
+		t.Fatalf("expected job status to remain canceled (not reverted to running), got %q", job.Status)
+	}
+	// A new deploy of the same stack must succeed (unique running index not stuck)
+	newStackID, _, _, err := cp.store.UpsertComposeStackAndCreateJob("race-stack", "all", "v2", "", false, 1)
+	if err != nil || newStackID != stackID {
+		t.Fatalf("expected redeploy after cancel to succeed and reuse stack ID, got id=%s err=%v", newStackID, err)
+	}
+}
+
+func TestComposeConflictDoesNotOverwriteStoredYAML(t *testing.T) {
+	cp := newTestAlertsControlPlane(t)
+	stackID, _, _, err := cp.store.UpsertComposeStackAndCreateJob("lock-stack", "all", "ORIGINAL_YAML", "K=OLD", false, 1)
+	if err != nil {
+		t.Fatalf("initial upsert: %v", err)
+	}
+	// Second concurrent upsert while job is still running must fail and roll back YAML/.env changes
+	_, _, _, err = cp.store.UpsertComposeStackAndCreateJob("lock-stack", "all", "MUTATED_YAML", "K=NEW", false, 1)
+	if err == nil {
+		t.Fatal("expected unique constraint error while job is running")
+	}
+	stack, err := cp.store.GetComposeStackByID(stackID)
+	if err != nil {
+		t.Fatalf("GetComposeStackByID: %v", err)
+	}
+	if stack.YAMLContent != "ORIGINAL_YAML" {
+		t.Fatalf("expected YAML to remain ORIGINAL_YAML after 409 rollback, got %q", stack.YAMLContent)
+	}
+}
+
+func TestComposeJobPruningKeepsLatest20(t *testing.T) {
+	cp := newTestAlertsControlPlane(t)
+	stackID, jobID, _, err := cp.store.UpsertComposeStackAndCreateJob("prune-stack", "all", "v1", "", false, 1)
+	if err != nil {
+		t.Fatalf("initial upsert: %v", err)
+	}
+	_ = cp.store.UpdateComposeDeployJob(jobID, "deployed", 1, []string{"n1"}, nil)
+	for i := 0; i < 24; i++ {
+		jid, err := cp.store.CreateComposeDeployJob(stackID, "prune-stack", "all", 1)
+		if err != nil {
+			t.Fatalf("create job %d: %v", i, err)
+		}
+		_ = cp.store.UpdateComposeDeployJob(jid, "deployed", 1, []string{"n1"}, nil)
+	}
+	cp.store.PruneOldComposeDeployJobs(stackID, 20)
+	// Verify via SQLite store that only 20 remain by checking latest job still exists and count is bounded
+	// Create one more and prune again to confirm no errors
+	jid, err := cp.store.CreateComposeDeployJob(stackID, "prune-stack", "all", 1)
+	if err != nil {
+		t.Fatalf("create final job: %v", err)
+	}
+	_ = cp.store.UpdateComposeDeployJob(jid, "deployed", 1, []string{"n1"}, nil)
+	cp.store.PruneOldComposeDeployJobs(stackID, 20)
+	if _, err := cp.store.GetComposeDeployJob(jid); err != nil {
+		t.Fatalf("expected newest job to survive pruning: %v", err)
+	}
+	// Oldest job (jobID) must have been pruned
+	if _, err := cp.store.GetComposeDeployJob(jobID); err == nil {
+		t.Fatal("expected oldest job (26th) to be pruned when keeping latest 20")
+	}
+}

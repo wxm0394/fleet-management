@@ -240,10 +240,28 @@ func (cp *ControlPlane) handleStackDown(w http.ResponseWriter, r *http.Request) 
 		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req)
 	}
 
-	targets, err := cp.matchingOnlineNodes(stack.TargetTag)
+	allNodes, err := cp.store.ListNodes()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
+	}
+	nodeByID := make(map[string]store.NodeRecord, len(allNodes))
+	for _, n := range allNodes {
+		nodeByID[n.ID] = n
+	}
+
+	targetIDs, err := cp.store.GetStackDeployedNodes(stack.ID)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if len(targetIDs) == 0 {
+		// Fallback for stacks never recorded with deployed_nodes: include all matching nodes (online & offline)
+		for _, n := range allNodes {
+			if nodeMatchesTargetTag(n, stack.TargetTag) {
+				targetIDs = append(targetIDs, n.ID)
+			}
+		}
 	}
 
 	payload, _ := json.Marshal(protocol.ComposeDownRequest{
@@ -253,27 +271,41 @@ func (cp *ControlPlane) handleStackDown(w http.ResponseWriter, r *http.Request) 
 
 	var mu sync.Mutex
 	var stoppedNodes []string
+	var remainingNodes []string
 	var errs []string
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 8)
-	for _, n := range targets {
+	for _, tid := range targetIDs {
+		nodeLabel := tid
+		if n, ok := nodeByID[tid]; ok && n.Hostname != "" {
+			nodeLabel = n.Hostname
+		}
+		sess, online := cp.sessions.Load(tid)
+		if !online || sess.(*yamux.Session).IsClosed() {
+			errs = append(errs, fmt.Sprintf("未处理: %s 离线", nodeLabel))
+			remainingNodes = append(remainingNodes, tid)
+			continue
+		}
+
 		wg.Add(1)
-		go func(node store.NodeRecord) {
+		go func(nodeID, label string) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			c, err := cp.newAgentClientWithTimeout(node.ID, 2*time.Minute)
+			c, err := cp.newAgentClientWithTimeout(nodeID, 2*time.Minute)
 			if err != nil {
 				mu.Lock()
-				errs = append(errs, fmt.Sprintf("%s: node offline", node.Hostname))
+				errs = append(errs, fmt.Sprintf("未处理: %s 离线", label))
+				remainingNodes = append(remainingNodes, nodeID)
 				mu.Unlock()
 				return
 			}
 			httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, "http://agent/rpc/compose/down", bytes.NewReader(payload))
 			if err != nil {
 				mu.Lock()
-				errs = append(errs, fmt.Sprintf("%s: %v", node.Hostname, err))
+				errs = append(errs, fmt.Sprintf("%s: %v", label, err))
+				remainingNodes = append(remainingNodes, nodeID)
 				mu.Unlock()
 				return
 			}
@@ -281,7 +313,8 @@ func (cp *ControlPlane) handleStackDown(w http.ResponseWriter, r *http.Request) 
 			resp, err := c.Do(httpReq)
 			if err != nil {
 				mu.Lock()
-				errs = append(errs, fmt.Sprintf("%s: %v", node.Hostname, err))
+				errs = append(errs, fmt.Sprintf("%s: %v", label, err))
+				remainingNodes = append(remainingNodes, nodeID)
 				mu.Unlock()
 				return
 			}
@@ -290,22 +323,24 @@ func (cp *ControlPlane) handleStackDown(w http.ResponseWriter, r *http.Request) 
 			_ = json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&downRes)
 			mu.Lock()
 			if downRes.Success {
-				stoppedNodes = append(stoppedNodes, node.ID)
+				stoppedNodes = append(stoppedNodes, nodeID)
 			} else {
 				msg := downRes.Error
 				if msg == "" {
 					msg = downRes.Output
 				}
-				errs = append(errs, fmt.Sprintf("%s: %s", node.Hostname, msg))
+				errs = append(errs, fmt.Sprintf("%s: %s", label, msg))
+				remainingNodes = append(remainingNodes, nodeID)
 			}
 			mu.Unlock()
-		}(n)
+		}(tid, nodeLabel)
 	}
 	wg.Wait()
 
+	_ = cp.store.SetComposeStackDeployedNodes(stack.ID, remainingNodes)
 	if req.DeleteRecord && len(errs) == 0 {
 		_ = cp.store.DeleteComposeStackAndJobs(stack.ID)
-	} else {
+	} else if len(errs) == 0 {
 		_ = cp.store.UpdateComposeStackStatus(stack.ID, "stopped")
 	}
 

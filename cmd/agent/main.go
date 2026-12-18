@@ -815,29 +815,14 @@ func handleComposeDeploy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dir := "stacks/" + req.Name
-	_ = os.MkdirAll(dir, 0755)
-	composePath := dir + "/docker-compose.yml"
-	if err := os.WriteFile(composePath, []byte(req.YAMLContent), 0644); err != nil {
+	composePath, err := writeComposeStackFiles("stacks", req.Name, req.YAMLContent, req.EnvContent, req.ClearEnv)
+	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(protocol.ComposeDeployResponse{
 			Success: false,
-			Error:   "Failed to save docker-compose.yml: " + err.Error(),
+			Error:   err.Error(),
 		})
 		return
-	}
-	envPath := dir + "/.env"
-	if req.ClearEnv {
-		_ = os.Remove(envPath)
-	} else if req.EnvContent != "" {
-		if err := os.WriteFile(envPath, []byte(req.EnvContent), 0600); err != nil {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(protocol.ComposeDeployResponse{
-				Success: false,
-				Error:   "Failed to save .env: " + err.Error(),
-			})
-			return
-		}
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)

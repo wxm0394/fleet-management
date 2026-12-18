@@ -121,6 +121,7 @@ type ComposeStackRecord struct {
 	LastJobErrors    []string `json:"last_job_errors,omitempty"`
 	HasEnv           bool     `json:"has_env,omitempty"`
 	EnvKeys          []string `json:"env_keys,omitempty"`
+	DeployedNodes    []string `json:"deployed_nodes,omitempty"`
 }
 
 type ComposeDeployJobRecord struct {
@@ -352,6 +353,15 @@ func NewSQLiteStore(dbPath string) (*Store, error) {
 	_, _ = db.Exec(`ALTER TABLE nodes ADD COLUMN keepalive_enabled INTEGER DEFAULT 0`)
 	_, _ = db.Exec(`ALTER TABLE nodes ADD COLUMN keepalive_cpu_percent INTEGER DEFAULT 20`)
 	_, _ = db.Exec(`ALTER TABLE compose_stacks ADD COLUMN env_content_encrypted TEXT DEFAULT ''`)
+	_, _ = db.Exec(`ALTER TABLE compose_stacks ADD COLUMN deployed_nodes_json TEXT DEFAULT '[]'`)
+	if err := deduplicateLegacyComposeStacks(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_compose_stacks_name ON compose_stacks(name)`); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	_, _ = db.Exec(`UPDATE compose_deploy_jobs SET status = 'failed', errors_json = '["interrupted by control plane restart"]', updated_at = ? WHERE status = 'running'`, time.Now().Unix())
 	_, _ = db.Exec(`UPDATE compose_stacks SET status = 'failed', updated_at = ? WHERE status = 'deploying'`, time.Now().Unix())
 	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_compose_deploy_jobs_running_name ON compose_deploy_jobs(name) WHERE status = 'running'`); err != nil {
@@ -970,7 +980,7 @@ func (s *Store) GetComposeStack(id string) (*ComposeStackRecord, error) {
 }
 
 func (s *Store) ListComposeStacks() ([]ComposeStackRecord, error) {
-	rows, err := s.db.Query(`SELECT id, name, COALESCE(target_tag, ''), COALESCE(yaml_content, ''), COALESCE(env_content_encrypted, ''), COALESCE(status, 'pending'), updated_at FROM compose_stacks ORDER BY updated_at DESC`)
+	rows, err := s.db.Query(`SELECT id, name, COALESCE(target_tag, ''), COALESCE(yaml_content, ''), COALESCE(env_content_encrypted, ''), COALESCE(deployed_nodes_json, '[]'), COALESCE(status, 'pending'), updated_at FROM compose_stacks ORDER BY updated_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -978,8 +988,8 @@ func (s *Store) ListComposeStacks() ([]ComposeStackRecord, error) {
 	var list []ComposeStackRecord
 	for rows.Next() {
 		var r ComposeStackRecord
-		var encEnv string
-		if err := rows.Scan(&r.ID, &r.Name, &r.TargetTag, &r.YAMLContent, &encEnv, &r.Status, &r.UpdatedAt); err != nil {
+		var encEnv, deployedJSON string
+		if err := rows.Scan(&r.ID, &r.Name, &r.TargetTag, &r.YAMLContent, &encEnv, &deployedJSON, &r.Status, &r.UpdatedAt); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
@@ -989,6 +999,7 @@ func (s *Store) ListComposeStacks() ([]ComposeStackRecord, error) {
 				r.EnvKeys = ExtractEnvKeys(dec)
 			}
 		}
+		_ = json.Unmarshal([]byte(deployedJSON), &r.DeployedNodes)
 		list = append(list, r)
 	}
 	// Must close rows before issuing follow-up queries because MaxOpenConns is 1.
@@ -1056,7 +1067,7 @@ func (s *Store) UpdateComposeDeployJob(jobID, status string, completedNodes int,
 	nodesJSON, _ := json.Marshal(deployedNodes)
 	errsJSON, _ := json.Marshal(deployErrors)
 	_, err := s.db.Exec(
-		`UPDATE compose_deploy_jobs SET status = ?, completed_nodes = ?, deployed_nodes_json = ?, errors_json = ?, updated_at = ? WHERE id = ?`,
+		`UPDATE compose_deploy_jobs SET status = ?, completed_nodes = ?, deployed_nodes_json = ?, errors_json = ?, updated_at = ? WHERE id = ? AND status = 'running'`,
 		status, completedNodes, string(nodesJSON), string(errsJSON), time.Now().Unix(), jobID,
 	)
 	return err

@@ -2050,6 +2050,9 @@ func (cp *ControlPlane) runComposeDeployJob(ctx context.Context, cancel context.
 	}
 	wg.Wait()
 
+	if len(deployedNodes) > 0 {
+		_ = cp.store.MergeComposeStackDeployedNodes(stackID, deployedNodes)
+	}
 	if ctx.Err() != nil {
 		return
 	}
@@ -2090,23 +2093,14 @@ func (cp *ControlPlane) handleCreateStack(w http.ResponseWriter, r *http.Request
 		http.Error(w, "a deployment for stack "+req.Name+" is already running", http.StatusConflict)
 		return
 	}
-	id, created, resolvedEnv, err := cp.store.UpsertComposeStack(req.Name, req.TargetTag, req.YAMLContent, req.EnvContent, req.ClearEnv)
-	if err != nil {
-		http.Error(w, err.Error(), 500)
-		return
-	}
-
 	targets, err := cp.matchingOnlineNodes(req.TargetTag)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
 
-	jobID, err := cp.store.CreateComposeDeployJob(id, req.Name, req.TargetTag, len(targets))
+	id, jobID, resolvedEnv, err := cp.store.UpsertComposeStackAndCreateJob(req.Name, req.TargetTag, req.YAMLContent, req.EnvContent, req.ClearEnv, len(targets))
 	if err != nil {
-		if created {
-			_ = cp.store.DeleteComposeStack(id)
-		}
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			http.Error(w, "a deployment for stack "+req.Name+" is already running", http.StatusConflict)
 			return

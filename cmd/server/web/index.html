@@ -284,7 +284,7 @@
                 <div id="stack-inspector-panel" class="hidden bg-gray-900/80 border border-teal-800/60 rounded-lg p-4 space-y-3 text-xs">
                     <div class="flex items-center justify-between">
                         <h3 id="stack-inspector-title" class="font-bold text-teal-300">Stack Status &amp; Logs</h3>
-                        <button type="button" onclick="document.getElementById('stack-inspector-panel').classList.add('hidden')" class="text-gray-400 hover:text-white">Hide</button>
+                        <button id="stack-inspector-hide" type="button" class="text-gray-400 hover:text-white">Hide</button>
                     </div>
                     <div id="stack-status-nodes" class="space-y-2"></div>
                     <div id="stack-logs-wrap" class="hidden space-y-1.5">
@@ -1460,6 +1460,10 @@
             pre.textContent = data.logs || data.error || '(empty)';
         }
 
+        document.getElementById('stack-inspector-hide')?.addEventListener('click', () => {
+            document.getElementById('stack-inspector-panel')?.classList.add('hidden');
+        });
+
         document.getElementById('stack-logs-refresh')?.addEventListener('click', () => {
             if (activeLogsStackId && activeLogsNodeId) {
                 loadStackLogs(activeLogsStackId, activeLogsNodeId, document.getElementById('stack-logs-label')?.textContent?.replace(/^Logs on /, ''));
@@ -1520,7 +1524,7 @@
             const statusEl = document.getElementById('stack-deploy-status');
             const res = await apiFetch(`/api/v1/stacks/jobs/${encodeURIComponent(activeComposeJobId)}/cancel`, { method: 'POST' });
             if (res.ok) {
-                if (statusEl) statusEl.textContent = 'Deployment canceled.';
+                if (statusEl) statusEl.textContent = 'Deployment canceled (already deployed nodes remain untouched; partial containers may need Down).';
                 document.getElementById('stack-cancel-btn')?.classList.add('hidden');
                 activeComposeJobId = null;
                 fetchComposeStacks();

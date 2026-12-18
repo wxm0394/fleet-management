@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 )
@@ -59,5 +61,31 @@ func TestComposeLifecycleHandlersRejectInvalidNames(t *testing.T) {
 		if rec3.Code != http.StatusBadRequest {
 			t.Errorf("down: expected 400 for %q, got %d", bad, rec3.Code)
 		}
+	}
+}
+
+func TestWriteComposeStackFilesEnvPermissions0600(t *testing.T) {
+	base := t.TempDir()
+	composePath, err := writeComposeStackFiles(base, "my-app", "services: {}\n", "SECRET=123\n", false)
+	if err != nil {
+		t.Fatalf("writeComposeStackFiles: %v", err)
+	}
+	if filepath.Base(composePath) != "docker-compose.yml" {
+		t.Fatalf("unexpected composePath: %s", composePath)
+	}
+	envPath := filepath.Join(base, "my-app", ".env")
+	info, err := os.Stat(envPath)
+	if err != nil {
+		t.Fatalf("stat .env: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0600 {
+		t.Fatalf("expected .env mode 0600, got %04o", perm)
+	}
+	// clearEnv=true removes .env
+	if _, err := writeComposeStackFiles(base, "my-app", "services: {}\n", "", true); err != nil {
+		t.Fatalf("clearEnv writeComposeStackFiles: %v", err)
+	}
+	if _, err := os.Stat(envPath); !os.IsNotExist(err) {
+		t.Fatalf("expected .env to be removed when clearEnv=true, got err=%v", err)
 	}
 }
