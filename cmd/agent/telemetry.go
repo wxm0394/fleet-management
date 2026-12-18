@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"fleet-panel/pkg/protocol"
@@ -369,20 +370,54 @@ func collectSmartDisks() ([]protocol.SmartDisk, string) {
 	if err := json.Unmarshal(scanOut, &scan); err != nil {
 		return []protocol.SmartDisk{}, ""
 	}
-	out := make([]protocol.SmartDisk, 0, len(scan.Devices))
-	for i, dev := range scan.Devices {
-		if i >= 12 || dev.Name == "" {
-			break
+	maxDevs := len(scan.Devices)
+	if maxDevs > 12 {
+		maxDevs = 12
+	}
+	results := make([]protocol.SmartDisk, maxDevs)
+	valid := make([]bool, maxDevs)
+	var timedOut int
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 4)
+	for i := 0; i < maxDevs; i++ {
+		devName := scan.Devices[i].Name
+		if devName == "" {
+			continue
 		}
-		dCtx, dCancel := context.WithTimeout(context.Background(), 4*time.Second)
-		// smartctl returns non-zero bitmask exit codes even on valid SMART JSON
-		raw, _ := exec.CommandContext(dCtx, smartctlPath, "-H", "-A", "-i", "-j", dev.Name).Output()
-		dCancel()
-		if disk, ok := parseSmartctlJSON(dev.Name, raw); ok {
-			out = append(out, disk)
+		wg.Add(1)
+		go func(idx int, name string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			dCtx, dCancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer dCancel()
+			raw, cmdErr := exec.CommandContext(dCtx, smartctlPath, "-H", "-A", "-i", "-j", name).Output()
+			if dCtx.Err() == context.DeadlineExceeded {
+				mu.Lock()
+				timedOut++
+				mu.Unlock()
+				return
+			}
+			_ = cmdErr // smartctl returns non-zero bitmask exit codes even on valid SMART JSON
+			if disk, ok := parseSmartctlJSON(name, raw); ok {
+				results[idx] = disk
+				valid[idx] = true
+			}
+		}(i, devName)
+	}
+	wg.Wait()
+	out := make([]protocol.SmartDisk, 0, maxDevs)
+	for i := 0; i < maxDevs; i++ {
+		if valid[i] {
+			out = append(out, results[i])
 		}
 	}
-	return out, ""
+	note := ""
+	if timedOut > 0 {
+		note = "smartctl timed out on " + strconv.Itoa(timedOut) + " disk(s)"
+	}
+	return out, note
 }
 
 func parseZpoolScanLines(raw string) map[string]string {
@@ -455,10 +490,20 @@ func collectZFSPools() ([]protocol.ZFSPool, string) {
 
 func collectDeepTelemetry(nodeID string) protocol.NodeTelemetry {
 	cpuLimit, memUsedMB, memLimitMB := readCgroupV2Limits()
-	containers, cNote := collectDockerContainers()
-	services, sNote := collectSystemdServices()
-	disks, dNote := collectSmartDisks()
-	pools, zNote := collectZFSPools()
+	var (
+		containers                 []protocol.ContainerStat
+		services                   []protocol.SystemdService
+		disks                      []protocol.SmartDisk
+		pools                      []protocol.ZFSPool
+		cNote, sNote, dNote, zNote string
+		wg                         sync.WaitGroup
+	)
+	wg.Add(4)
+	go func() { defer wg.Done(); containers, cNote = collectDockerContainers() }()
+	go func() { defer wg.Done(); services, sNote = collectSystemdServices() }()
+	go func() { defer wg.Done(); disks, dNote = collectSmartDisks() }()
+	go func() { defer wg.Done(); pools, zNote = collectZFSPools() }()
+	wg.Wait()
 
 	var notes []string
 	for _, n := range []string{cNote, sNote, dNote, zNote} {

@@ -5,8 +5,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"fleet-panel/pkg/protocol"
 
@@ -73,11 +75,34 @@ func TestHandleNodeTelemetryCachingAndRefresh(t *testing.T) {
 		t.Fatalf("expected cached response (calls=1), got code=%d calls=%d", rec2.Code, agentCalls.Load())
 	}
 
-	// 3rd call with ?refresh=1 bypasses cache
+	// 3rd call with ?refresh=1 immediately (< 3s min refresh) still hits cache
 	rec3 := httptest.NewRecorder()
 	mux.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/api/v1/nodes/node-pve/telemetry?refresh=1", nil))
-	if rec3.Code != http.StatusOK || agentCalls.Load() != 2 {
-		t.Fatalf("expected refresh to hit agent (calls=2), got code=%d calls=%d", rec3.Code, agentCalls.Load())
+	if rec3.Code != http.StatusOK || agentCalls.Load() != 1 {
+		t.Fatalf("expected min refresh guard to return cached response (calls=1), got code=%d calls=%d", rec3.Code, agentCalls.Load())
+	}
+
+	// Backdate cache past 3s min refresh and fire 4 concurrent ?refresh=1 calls -> singleflight coalesces to 1 agent call
+	if raw, ok := cp.telemetryCache.Load("node-pve"); ok {
+		entry := raw.(cachedTelemetry)
+		entry.fetchedAt = time.Now().Add(-5 * time.Second)
+		cp.telemetryCache.Store("node-pve", entry)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/nodes/node-pve/telemetry?refresh=1", nil))
+			if rec.Code != http.StatusOK {
+				t.Errorf("concurrent telemetry expected 200, got %d", rec.Code)
+			}
+		}()
+	}
+	wg.Wait()
+	if agentCalls.Load() != 2 {
+		t.Fatalf("expected singleflight to coalesce concurrent refresh into calls=2, got %d", agentCalls.Load())
 	}
 
 	// Service logs rejects invalid unit name before reaching agent

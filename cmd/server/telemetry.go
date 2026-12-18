@@ -1,13 +1,16 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"fleet-panel/pkg/protocol"
@@ -15,9 +18,86 @@ import (
 
 var serverValidUnitRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9@_.:-]{0,127}$`)
 
+const (
+	telemetryCacheTTL      = 15 * time.Second
+	telemetryMinRefreshTTL = 3 * time.Second
+)
+
 type cachedTelemetry struct {
 	data      protocol.NodeTelemetry
 	fetchedAt time.Time
+}
+
+type telemetryFlight struct {
+	done chan struct{}
+	data protocol.NodeTelemetry
+	err  error
+	code int
+}
+
+var (
+	telemetryFlightsMu sync.Mutex
+	telemetryFlights   = make(map[string]*telemetryFlight)
+)
+
+func (cp *ControlPlane) fetchTelemetrySingleflight(ctx context.Context, nodeID string) (protocol.NodeTelemetry, int, error) {
+	telemetryFlightsMu.Lock()
+	if f, ok := telemetryFlights[nodeID]; ok {
+		telemetryFlightsMu.Unlock()
+		select {
+		case <-f.done:
+			return f.data, f.code, f.err
+		case <-ctx.Done():
+			return protocol.NodeTelemetry{}, http.StatusRequestTimeout, ctx.Err()
+		}
+	}
+	f := &telemetryFlight{done: make(chan struct{})}
+	telemetryFlights[nodeID] = f
+	telemetryFlightsMu.Unlock()
+
+	defer func() {
+		close(f.done)
+		telemetryFlightsMu.Lock()
+		delete(telemetryFlights, nodeID)
+		telemetryFlightsMu.Unlock()
+	}()
+
+	c, err := cp.newAgentClientWithTimeout(nodeID, 15*time.Second)
+	if err != nil {
+		f.code = http.StatusServiceUnavailable
+		f.err = errors.New("node offline")
+		return protocol.NodeTelemetry{}, f.code, f.err
+	}
+	reqCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://agent/rpc/telemetry", nil)
+	if err != nil {
+		f.code = http.StatusInternalServerError
+		f.err = err
+		return protocol.NodeTelemetry{}, f.code, f.err
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		f.code = http.StatusBadGateway
+		f.err = errors.New("failed to collect telemetry: " + err.Error())
+		return protocol.NodeTelemetry{}, f.code, f.err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		f.code = http.StatusBadGateway
+		f.err = errors.New("agent telemetry endpoint returned error")
+		return protocol.NodeTelemetry{}, f.code, f.err
+	}
+	var telemetry protocol.NodeTelemetry
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&telemetry); err != nil {
+		f.code = http.StatusBadGateway
+		f.err = errors.New("invalid telemetry response: " + err.Error())
+		return protocol.NodeTelemetry{}, f.code, f.err
+	}
+	cp.telemetryCache.Store(nodeID, cachedTelemetry{data: telemetry, fetchedAt: time.Now()})
+	f.data = telemetry
+	f.code = http.StatusOK
+	return telemetry, http.StatusOK, nil
 }
 
 func (cp *ControlPlane) handleNodeTelemetry(w http.ResponseWriter, r *http.Request) {
@@ -28,43 +108,21 @@ func (cp *ControlPlane) handleNodeTelemetry(w http.ResponseWriter, r *http.Reque
 	}
 
 	refresh := r.URL.Query().Get("refresh") == "1"
-	if !refresh {
-		if raw, ok := cp.telemetryCache.Load(nodeID); ok {
-			entry := raw.(cachedTelemetry)
-			if time.Since(entry.fetchedAt) < 15*time.Second {
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(entry.data)
-				return
-			}
+	if raw, ok := cp.telemetryCache.Load(nodeID); ok {
+		entry := raw.(cachedTelemetry)
+		age := time.Since(entry.fetchedAt)
+		if (!refresh && age < telemetryCacheTTL) || (refresh && age < telemetryMinRefreshTTL) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(entry.data)
+			return
 		}
 	}
 
-	c, err := cp.newAgentClientWithTimeout(nodeID, 15*time.Second)
+	telemetry, statusCode, err := cp.fetchTelemetrySingleflight(r.Context(), nodeID)
 	if err != nil {
-		http.Error(w, "node offline", http.StatusServiceUnavailable)
+		http.Error(w, err.Error(), statusCode)
 		return
 	}
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, "http://agent/rpc/telemetry", nil)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	resp, err := c.Do(req)
-	if err != nil {
-		http.Error(w, "failed to collect telemetry: "+err.Error(), http.StatusBadGateway)
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		http.Error(w, "agent telemetry endpoint returned error", http.StatusBadGateway)
-		return
-	}
-	var telemetry protocol.NodeTelemetry
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&telemetry); err != nil {
-		http.Error(w, "invalid telemetry response: "+err.Error(), http.StatusBadGateway)
-		return
-	}
-	cp.telemetryCache.Store(nodeID, cachedTelemetry{data: telemetry, fetchedAt: time.Now()})
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(telemetry)
 }

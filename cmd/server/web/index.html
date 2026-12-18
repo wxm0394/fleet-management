@@ -576,7 +576,7 @@
                     <div id="telemetry-logs-panel" class="hidden mt-4">
                         <div class="flex items-center justify-between mb-1">
                             <span id="telemetry-logs-title" class="font-mono text-purple-300"></span>
-                            <button onclick="document.getElementById('telemetry-logs-panel').classList.add('hidden')" class="text-gray-400 hover:text-white">Hide</button>
+                            <button id="telemetry-logs-hide" type="button" class="text-gray-400 hover:text-white">Hide</button>
                         </div>
                         <pre id="telemetry-logs-pre" class="bg-black/80 border border-gray-700 rounded p-3 text-[11px] font-mono text-gray-200 overflow-x-auto max-h-64 whitespace-pre-wrap"></pre>
                     </div>
@@ -2012,6 +2012,10 @@
                 `).join('');
             }
         }
+
+        document.getElementById('telemetry-logs-hide')?.addEventListener('click', () => {
+            document.getElementById('telemetry-logs-panel')?.classList.add('hidden');
+        });
 
         document.getElementById('telemetry-refresh-btn')?.addEventListener('click', () => {
             if (activeTelemetryNodeId) openTelemetry(activeTelemetryNodeId, true);
