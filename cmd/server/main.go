@@ -87,6 +87,7 @@ type ControlPlane struct {
 	sessions          sync.Map // key: nodeID (string), value: *yamux.Session
 	agentClients      sync.Map // key: nodeID (string), value: *http.Client (reused per session)
 	metricsCache      sync.Map // key: nodeID (string), value: protocol.NodeMetrics
+	telemetryCache    sync.Map // key: nodeID (string), value: cachedTelemetry
 	lastHistoryWrite  sync.Map // key: nodeID (string), value: int64 (unix timestamp)
 	lastOnlineState   sync.Map // key: nodeID (string), value: bool
 	lastCaddySync     sync.Map // key: nodeID (string), value: int64 (unix timestamp)
@@ -469,6 +470,8 @@ func main() {
 	mux.HandleFunc("DELETE /api/v1/nodes/{id}", cp.handleDeleteNode)
 	mux.HandleFunc("GET /api/v1/nodes/{id}/metrics", cp.handleNodeMetrics)
 	mux.HandleFunc("GET /api/v1/nodes/{id}/history", cp.handleNodeHistory)
+	mux.HandleFunc("GET /api/v1/nodes/{id}/telemetry", cp.handleNodeTelemetry)
+	mux.HandleFunc("GET /api/v1/nodes/{id}/service-logs", cp.handleNodeServiceLogs)
 	mux.HandleFunc("GET /api/v1/pve/overview", cp.handlePVEOverview)
 	mux.HandleFunc("POST /api/v1/pve/config", cp.handlePVEConfig)
 	mux.HandleFunc("POST /api/v1/pve/guests/{node}/{type}/{vmid}/action", cp.handlePVEGuestAction)
@@ -1587,6 +1590,7 @@ func (cp *ControlPlane) handleDeleteNode(w http.ResponseWriter, r *http.Request)
 	}
 	cp.agentClients.Delete(nodeID)
 	cp.metricsCache.Delete(nodeID)
+	cp.telemetryCache.Delete(nodeID)
 	cp.lastHistoryWrite.Delete(nodeID)
 	cp.lastCaddySync.Delete(nodeID)
 	cp.lastOnlineState.Delete(nodeID)
