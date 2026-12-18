@@ -76,6 +76,9 @@ func main() {
 	mux.HandleFunc("GET /rpc/pty", handlePTY)
 	mux.HandleFunc("POST /rpc/caddy/sync", handleCaddySync)
 	mux.HandleFunc("POST /rpc/compose/deploy", handleComposeDeploy)
+	mux.HandleFunc("GET /rpc/compose/status", handleComposeStatus)
+	mux.HandleFunc("GET /rpc/compose/logs", handleComposeLogs)
+	mux.HandleFunc("POST /rpc/compose/down", handleComposeDown)
 	mux.HandleFunc("POST /rpc/keepalive/config", handleKeepaliveConfig)
 	mux.HandleFunc("GET /rpc/telemetry", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -833,25 +836,32 @@ func handleComposeDeploy(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	envPath := dir + "/.env"
+	if req.ClearEnv {
+		_ = os.Remove(envPath)
+	} else if req.EnvContent != "" {
+		if err := os.WriteFile(envPath, []byte(req.EnvContent), 0600); err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(protocol.ComposeDeployResponse{
+				Success: false,
+				Error:   "Failed to save .env: " + err.Error(),
+			})
+			return
+		}
+	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "docker", "compose", "-f", composePath, "up", "-d")
-	out, err := cmd.CombinedOutput()
+	out, err := runComposeCmd(ctx, composePath, "up", "-d", "--remove-orphans")
 	if err != nil {
-		cmdLegacy := exec.CommandContext(ctx, "docker-compose", "-f", composePath, "up", "-d")
-		outLegacy, errLegacy := cmdLegacy.CombinedOutput()
-		if errLegacy != nil {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(protocol.ComposeDeployResponse{
-				Success: false,
-				Output:  string(out) + "\n" + string(outLegacy),
-				Error:   errLegacy.Error(),
-			})
-			return
-		}
-		out = outLegacy
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(protocol.ComposeDeployResponse{
+			Success: false,
+			Output:  string(out),
+			Error:   err.Error(),
+		})
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")

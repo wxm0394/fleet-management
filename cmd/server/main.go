@@ -107,6 +107,7 @@ type ControlPlane struct {
 	ptyActiveTotal    int
 	maxPTYPerNode     int
 	maxPTYGlobal      int
+	composeJobCancels sync.Map // key: jobID (string), value: context.CancelFunc
 }
 
 type authAttempt struct {
@@ -491,6 +492,11 @@ func main() {
 	mux.HandleFunc("GET /api/v1/stacks", cp.handleListStacks)
 	mux.HandleFunc("POST /api/v1/stacks", cp.handleCreateStack)
 	mux.HandleFunc("GET /api/v1/stacks/jobs/{id}", cp.handleGetComposeJob)
+	mux.HandleFunc("POST /api/v1/stacks/jobs/{id}/cancel", cp.handleCancelComposeJob)
+	mux.HandleFunc("GET /api/v1/stacks/item/{id}/status", cp.handleStackStatus)
+	mux.HandleFunc("GET /api/v1/stacks/item/{id}/logs", cp.handleStackLogs)
+	mux.HandleFunc("POST /api/v1/stacks/item/{id}/down", cp.handleStackDown)
+	mux.HandleFunc("DELETE /api/v1/stacks/item/{id}", cp.handleDeleteStack)
 	mux.HandleFunc("POST /api/v1/nodes/{id}/keepalive", cp.handleNodeKeepalive)
 	mux.HandleFunc("/api/v1/alerts/channels", cp.handleAlertChannels)
 	mux.HandleFunc("DELETE /api/v1/alerts/channels/{id}", cp.handleDeleteAlertChannel)
@@ -1971,10 +1977,17 @@ func nodeMatchesTargetTag(node store.NodeRecord, targetTag string) bool {
 	return false
 }
 
-func (cp *ControlPlane) runComposeDeployJob(jobID, stackID, name, yamlContent string, targets []store.NodeRecord) {
+func (cp *ControlPlane) runComposeDeployJob(ctx context.Context, cancel context.CancelFunc, jobID, stackID, name, yamlContent, envContent string, clearEnv bool, targets []store.NodeRecord) {
+	defer func() {
+		cancel()
+		cp.composeJobCancels.Delete(jobID)
+	}()
+
 	payload, _ := json.Marshal(protocol.ComposeDeployRequest{
 		Name:        name,
 		YAMLContent: yamlContent,
+		EnvContent:  envContent,
+		ClearEnv:    clearEnv,
 	})
 
 	var mu sync.Mutex
@@ -1988,8 +2001,12 @@ func (cp *ControlPlane) runComposeDeployJob(jobID, stackID, name, yamlContent st
 		wg.Add(1)
 		go func(n store.NodeRecord) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
 
 			var errStr string
 			var okNode bool
@@ -1997,21 +2014,27 @@ func (cp *ControlPlane) runComposeDeployJob(jobID, stackID, name, yamlContent st
 			if err != nil {
 				errStr = fmt.Sprintf("%s: node offline (%v)", n.Hostname, err)
 			} else {
-				resp, err := client.Post("http://agent/rpc/compose/deploy", "application/json", bytes.NewReader(payload))
-				if err != nil {
-					errStr = fmt.Sprintf("%s: %v", n.Hostname, err)
+				httpReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, "http://agent/rpc/compose/deploy", bytes.NewReader(payload))
+				if reqErr != nil {
+					errStr = fmt.Sprintf("%s: %v", n.Hostname, reqErr)
 				} else {
-					var deployRes protocol.ComposeDeployResponse
-					_ = json.NewDecoder(resp.Body).Decode(&deployRes)
-					resp.Body.Close()
-					if deployRes.Success {
-						okNode = true
+					httpReq.Header.Set("Content-Type", "application/json")
+					resp, err := client.Do(httpReq)
+					if err != nil {
+						errStr = fmt.Sprintf("%s: %v", n.Hostname, err)
 					} else {
-						errMsg := deployRes.Error
-						if errMsg == "" {
-							errMsg = deployRes.Output
+						var deployRes protocol.ComposeDeployResponse
+						_ = json.NewDecoder(resp.Body).Decode(&deployRes)
+						resp.Body.Close()
+						if deployRes.Success {
+							okNode = true
+						} else {
+							errMsg := deployRes.Error
+							if errMsg == "" {
+								errMsg = deployRes.Output
+							}
+							errStr = fmt.Sprintf("%s: %s", n.Hostname, errMsg)
 						}
-						errStr = fmt.Sprintf("%s: %s", n.Hostname, errMsg)
 					}
 				}
 			}
@@ -2023,11 +2046,17 @@ func (cp *ControlPlane) runComposeDeployJob(jobID, stackID, name, yamlContent st
 			} else if errStr != "" {
 				deployErrors = append(deployErrors, errStr)
 			}
-			_ = cp.store.UpdateComposeDeployJob(jobID, "running", completed, deployedNodes, deployErrors)
+			if ctx.Err() == nil {
+				_ = cp.store.UpdateComposeDeployJob(jobID, "running", completed, deployedNodes, deployErrors)
+			}
 			mu.Unlock()
 		}(node)
 	}
 	wg.Wait()
+
+	if ctx.Err() != nil {
+		return
+	}
 
 	status := "pending"
 	if len(deployedNodes) > 0 && len(deployErrors) == 0 {
@@ -2044,8 +2073,10 @@ func (cp *ControlPlane) handleCreateStack(w http.ResponseWriter, r *http.Request
 		Name        string `json:"name"`
 		TargetTag   string `json:"target_tag"`
 		YAMLContent string `json:"yaml_content"`
+		EnvContent  string `json:"env_content"`
+		ClearEnv    bool   `json:"clear_env"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
 		http.Error(w, err.Error(), 400)
 		return
 	}
@@ -2063,30 +2094,23 @@ func (cp *ControlPlane) handleCreateStack(w http.ResponseWriter, r *http.Request
 		http.Error(w, "a deployment for stack "+req.Name+" is already running", http.StatusConflict)
 		return
 	}
-	id, err := cp.store.CreateComposeStack(req.Name, req.TargetTag, req.YAMLContent)
+	id, created, resolvedEnv, err := cp.store.UpsertComposeStack(req.Name, req.TargetTag, req.YAMLContent, req.EnvContent, req.ClearEnv)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
 
-	nodes, err := cp.store.ListNodes()
+	targets, err := cp.matchingOnlineNodes(req.TargetTag)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
-	}
-	var targets []store.NodeRecord
-	for _, n := range nodes {
-		if !nodeMatchesTargetTag(n, req.TargetTag) {
-			continue
-		}
-		if s, ok := cp.sessions.Load(n.ID); ok && !s.(*yamux.Session).IsClosed() {
-			targets = append(targets, n)
-		}
 	}
 
 	jobID, err := cp.store.CreateComposeDeployJob(id, req.Name, req.TargetTag, len(targets))
 	if err != nil {
-		_ = cp.store.DeleteComposeStack(id)
+		if created {
+			_ = cp.store.DeleteComposeStack(id)
+		}
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			http.Error(w, "a deployment for stack "+req.Name+" is already running", http.StatusConflict)
 			return
@@ -2094,6 +2118,8 @@ func (cp *ControlPlane) handleCreateStack(w http.ResponseWriter, r *http.Request
 		http.Error(w, err.Error(), 500)
 		return
 	}
+	cp.store.PruneOldComposeDeployJobs(id, 20)
+	cp.recordAudit(r, "compose_deploy", id, req.Name, fmt.Sprintf("target=%s nodes=%d has_env=%v", req.TargetTag, len(targets), resolvedEnv != ""), "ok")
 
 	if len(targets) == 0 {
 		_ = cp.store.UpdateComposeDeployJob(jobID, "pending", 0, nil, nil)
@@ -2112,7 +2138,9 @@ func (cp *ControlPlane) handleCreateStack(w http.ResponseWriter, r *http.Request
 	}
 
 	_ = cp.store.UpdateComposeStackStatus(id, "deploying")
-	go cp.runComposeDeployJob(jobID, id, req.Name, req.YAMLContent, targets)
+	deployCtx, deployCancel := context.WithCancel(context.Background())
+	cp.composeJobCancels.Store(jobID, deployCancel)
+	go cp.runComposeDeployJob(deployCtx, deployCancel, jobID, id, req.Name, req.YAMLContent, resolvedEnv, req.ClearEnv, targets)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)
