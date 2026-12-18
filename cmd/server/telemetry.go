@@ -10,7 +10,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"fleet-panel/pkg/protocol"
@@ -35,15 +34,10 @@ type telemetryFlight struct {
 	code int
 }
 
-var (
-	telemetryFlightsMu sync.Mutex
-	telemetryFlights   = make(map[string]*telemetryFlight)
-)
-
-func (cp *ControlPlane) fetchTelemetrySingleflight(ctx context.Context, nodeID string) (protocol.NodeTelemetry, int, error) {
-	telemetryFlightsMu.Lock()
-	if f, ok := telemetryFlights[nodeID]; ok {
-		telemetryFlightsMu.Unlock()
+func (cp *ControlPlane) fetchTelemetrySingleflight(ctx context.Context, nodeID string, refresh bool) (protocol.NodeTelemetry, int, error) {
+	cp.telemetryFlightsMu.Lock()
+	if f, ok := cp.telemetryFlights[nodeID]; ok {
+		cp.telemetryFlightsMu.Unlock()
 		select {
 		case <-f.done:
 			return f.data, f.code, f.err
@@ -51,15 +45,26 @@ func (cp *ControlPlane) fetchTelemetrySingleflight(ctx context.Context, nodeID s
 			return protocol.NodeTelemetry{}, http.StatusRequestTimeout, ctx.Err()
 		}
 	}
+	if raw, ok := cp.telemetryCache.Load(nodeID); ok {
+		entry := raw.(cachedTelemetry)
+		age := time.Since(entry.fetchedAt)
+		if (!refresh && age < telemetryCacheTTL) || (refresh && age < telemetryMinRefreshTTL) {
+			cp.telemetryFlightsMu.Unlock()
+			return entry.data, http.StatusOK, nil
+		}
+	}
+	if cp.telemetryFlights == nil {
+		cp.telemetryFlights = make(map[string]*telemetryFlight)
+	}
 	f := &telemetryFlight{done: make(chan struct{})}
-	telemetryFlights[nodeID] = f
-	telemetryFlightsMu.Unlock()
+	cp.telemetryFlights[nodeID] = f
+	cp.telemetryFlightsMu.Unlock()
 
 	defer func() {
+		cp.telemetryFlightsMu.Lock()
+		delete(cp.telemetryFlights, nodeID)
+		cp.telemetryFlightsMu.Unlock()
 		close(f.done)
-		telemetryFlightsMu.Lock()
-		delete(telemetryFlights, nodeID)
-		telemetryFlightsMu.Unlock()
 	}()
 
 	c, err := cp.newAgentClientWithTimeout(nodeID, 15*time.Second)
@@ -118,7 +123,7 @@ func (cp *ControlPlane) handleNodeTelemetry(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
-	telemetry, statusCode, err := cp.fetchTelemetrySingleflight(r.Context(), nodeID)
+	telemetry, statusCode, err := cp.fetchTelemetrySingleflight(r.Context(), nodeID, refresh)
 	if err != nil {
 		http.Error(w, err.Error(), statusCode)
 		return

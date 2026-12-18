@@ -79,34 +79,36 @@ type ptyTicket struct {
 }
 
 type ControlPlane struct {
-	store             *store.Store
-	issuer            acme.Issuer
-	breaker           *circuit.Registry
-	breakerOnce       sync.Once
-	renewingCerts     sync.Map
-	sessions          sync.Map // key: nodeID (string), value: *yamux.Session
-	agentClients      sync.Map // key: nodeID (string), value: *http.Client (reused per session)
-	metricsCache      sync.Map // key: nodeID (string), value: protocol.NodeMetrics
-	telemetryCache    sync.Map // key: nodeID (string), value: cachedTelemetry
-	lastHistoryWrite  sync.Map // key: nodeID (string), value: int64 (unix timestamp)
-	lastOnlineState   sync.Map // key: nodeID (string), value: bool
-	lastCaddySync     sync.Map // key: nodeID (string), value: int64 (unix timestamp)
-	caddySyncInFlight sync.Map // key: nodeID (string), value: bool
-	authAttempts      sync.Map // key: client IP (string), value: *authAttempt
-	ptyTickets        sync.Map // key: ticket (string), value: ptyTicket
-	notionAPIKey      string
-	notionDBID        string
-	notionBaseURL     string
-	agentAMD64Path    string
-	agentARM64Path    string
-	trustProxy        bool
-	alertDispatcher   *alerts.Dispatcher
-	alertBreachSince  sync.Map // key: ruleID:targetID, value: time.Time
-	ptySlotsMu        sync.Mutex
-	ptySlots          map[string]int
-	ptyActiveTotal    int
-	maxPTYPerNode     int
-	maxPTYGlobal      int
+	store              *store.Store
+	issuer             acme.Issuer
+	breaker            *circuit.Registry
+	breakerOnce        sync.Once
+	renewingCerts      sync.Map
+	sessions           sync.Map // key: nodeID (string), value: *yamux.Session
+	agentClients       sync.Map // key: nodeID (string), value: *http.Client (reused per session)
+	metricsCache       sync.Map // key: nodeID (string), value: protocol.NodeMetrics
+	telemetryCache     sync.Map // key: nodeID (string), value: cachedTelemetry
+	telemetryFlightsMu sync.Mutex
+	telemetryFlights   map[string]*telemetryFlight
+	lastHistoryWrite   sync.Map // key: nodeID (string), value: int64 (unix timestamp)
+	lastOnlineState    sync.Map // key: nodeID (string), value: bool
+	lastCaddySync      sync.Map // key: nodeID (string), value: int64 (unix timestamp)
+	caddySyncInFlight  sync.Map // key: nodeID (string), value: bool
+	authAttempts       sync.Map // key: client IP (string), value: *authAttempt
+	ptyTickets         sync.Map // key: ticket (string), value: ptyTicket
+	notionAPIKey       string
+	notionDBID         string
+	notionBaseURL      string
+	agentAMD64Path     string
+	agentARM64Path     string
+	trustProxy         bool
+	alertDispatcher    *alerts.Dispatcher
+	alertBreachSince   sync.Map // key: ruleID:targetID, value: time.Time
+	ptySlotsMu         sync.Mutex
+	ptySlots           map[string]int
+	ptyActiveTotal     int
+	maxPTYPerNode      int
+	maxPTYGlobal       int
 }
 
 type authAttempt struct {
