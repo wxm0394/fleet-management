@@ -32,6 +32,9 @@ func writeComposeStackFiles(baseDir, name, yamlContent, envContent string, clear
 		if err := os.WriteFile(envPath, []byte(envContent), 0600); err != nil {
 			return "", fmt.Errorf("failed to save .env: %w", err)
 		}
+		if err := os.Chmod(envPath, 0600); err != nil {
+			return "", fmt.Errorf("failed to chmod .env: %w", err)
+		}
 	}
 	return composePath, nil
 }

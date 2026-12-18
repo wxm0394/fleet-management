@@ -174,7 +174,7 @@ func TestComposeCancelInFlightDeployAndDownLifecycle(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(protocol.ComposeDownResponse{Success: true, Output: "Removed"})
 	})
-	attachMockComposeAgent(t, cp, "docker-host-2", agentMux)
+	nodeID := attachMockComposeAgent(t, cp, "docker-host-2", agentMux)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/v1/stacks", cp.handleCreateStack)
@@ -234,6 +234,9 @@ func TestComposeCancelInFlightDeployAndDownLifecycle(t *testing.T) {
 	if logRec.Code != http.StatusOK || !strings.Contains(logRec.Body.String(), "listening on :80") {
 		t.Fatalf("unexpected stack logs response (%d): %s", logRec.Code, logRec.Body.String())
 	}
+
+	// Mark node as deployed so Down targets it explicitly
+	_ = cp.store.MergeComposeStackDeployedNodes(stackID, []string{nodeID})
 
 	// Safe Down defaults to remove_volumes=false
 	downRec := httptest.NewRecorder()
@@ -389,5 +392,151 @@ func TestComposeJobPruningKeepsLatest20(t *testing.T) {
 	// Oldest job (jobID) must have been pruned
 	if _, err := cp.store.GetComposeDeployJob(jobID); err == nil {
 		t.Fatal("expected oldest job (26th) to be pruned when keeping latest 20")
+	}
+}
+
+func TestComposeDownMixedOnlineOfflineRevokedAndNoResurrection(t *testing.T) {
+	cp := newTestAlertsControlPlane(t)
+
+	downCalls := make(map[string]int)
+	var downMu sync.Mutex
+	makeMux := func(host string) *http.ServeMux {
+		m := http.NewServeMux()
+		m.HandleFunc("POST /rpc/compose/deploy", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(protocol.ComposeDeployResponse{Success: true, Output: "ok"})
+		})
+		m.HandleFunc("POST /rpc/compose/down", func(w http.ResponseWriter, r *http.Request) {
+			downMu.Lock()
+			downCalls[host]++
+			downMu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(protocol.ComposeDownResponse{Success: true, Output: "stopped"})
+		})
+		return m
+	}
+
+	onlineID := attachMockComposeAgent(t, cp, "host-online", makeMux("host-online"))
+	offlineID := attachMockComposeAgent(t, cp, "host-offline", makeMux("host-offline"))
+	revokedID := attachMockComposeAgent(t, cp, "host-revoked", makeMux("host-revoked"))
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/stacks", cp.handleCreateStack)
+	mux.HandleFunc("GET /api/v1/stacks/jobs/{id}", cp.handleGetComposeJob)
+	mux.HandleFunc("POST /api/v1/stacks/item/{id}/down", cp.handleStackDown)
+
+	// Deploy to all 3 nodes
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/stacks", strings.NewReader(`{"name":"mixed-stack","target_tag":"all","yaml_content":"services:\n  a:\n    image: alpine\n"}`)))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var start map[string]any
+	_ = json.NewDecoder(rec.Body).Decode(&start)
+	stackID := start["id"].(string)
+	jobID := start["job_id"].(string)
+	for i := 0; i < 40; i++ {
+		jRec := httptest.NewRecorder()
+		mux.ServeHTTP(jRec, httptest.NewRequest(http.MethodGet, "/api/v1/stacks/jobs/"+jobID, nil))
+		var j store.ComposeDeployJobRecord
+		_ = json.NewDecoder(jRec.Body).Decode(&j)
+		if j.Status != "running" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Take host-offline offline, and revoke (delete) host-revoked from nodes table
+	cp.sessions.Delete(offlineID)
+	cp.sessions.Delete(revokedID)
+	if err := cp.store.DeleteNode(revokedID); err != nil {
+		t.Fatalf("DeleteNode(revokedID): %v", err)
+	}
+
+	// 1st Down with delete_record=true: online node stopped concurrently while offline node is reported and revoked node is dropped with note
+	downRec := httptest.NewRecorder()
+	mux.ServeHTTP(downRec, httptest.NewRequest(http.MethodPost, "/api/v1/stacks/item/"+stackID+"/down", strings.NewReader(`{"delete_record":true}`)))
+	if downRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on mixed down, got %d: %s", downRec.Code, downRec.Body.String())
+	}
+	var resp struct {
+		OK           bool     `json:"ok"`
+		StoppedNodes []string `json:"stopped_nodes"`
+		Errors       []string `json:"errors"`
+		Notes        []string `json:"notes"`
+	}
+	_ = json.NewDecoder(downRec.Body).Decode(&resp)
+	if resp.OK {
+		t.Fatalf("expected ok=false due to offline node, got %+v", resp)
+	}
+	if len(resp.StoppedNodes) != 1 || resp.StoppedNodes[0] != onlineID {
+		t.Fatalf("expected onlineID stopped, got %+v", resp.StoppedNodes)
+	}
+	if len(resp.Errors) != 1 || !strings.Contains(resp.Errors[0], "host-offline") {
+		t.Fatalf("expected single offline error for host-offline, got %+v", resp.Errors)
+	}
+	if len(resp.Notes) != 1 || !strings.Contains(resp.Notes[0], "已吊销") {
+		t.Fatalf("expected revoked note, got %+v", resp.Notes)
+	}
+	// Stack record must still exist, with only offlineID remaining
+	remaining, err := cp.store.GetStackDeployedNodes(stackID)
+	if err != nil {
+		t.Fatalf("GetStackDeployedNodes: %v", err)
+	}
+	if len(remaining) != 1 || remaining[0] != offlineID {
+		t.Fatalf("expected only offlineID remaining, got %v", remaining)
+	}
+
+	// Now revoke offlineID too and Down again without delete_record -> deployed_nodes becomes [] and MUST NOT resurrect old job nodes
+	if err := cp.store.DeleteNode(offlineID); err != nil {
+		t.Fatalf("DeleteNode(offlineID): %v", err)
+	}
+	downRec2 := httptest.NewRecorder()
+	mux.ServeHTTP(downRec2, httptest.NewRequest(http.MethodPost, "/api/v1/stacks/item/"+stackID+"/down", strings.NewReader(`{}`)))
+	if downRec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 on 2nd down, got %d", downRec2.Code)
+	}
+	afterEmpty, err := cp.store.GetStackDeployedNodes(stackID)
+	if err != nil {
+		t.Fatalf("GetStackDeployedNodes after full down: %v", err)
+	}
+	if len(afterEmpty) != 0 {
+		t.Fatalf("expected deployed_nodes to stay empty after full down (no resurrection), got %v", afterEmpty)
+	}
+}
+
+func TestComposeCancelAfterNaturalCompletionReturns409(t *testing.T) {
+	cp := newTestAlertsControlPlane(t)
+	stackID, jobID, _, err := cp.store.UpsertComposeStackAndCreateJob("done-stack", "all", "v1", "", false, 1)
+	if err != nil {
+		t.Fatalf("UpsertComposeStackAndCreateJob: %v", err)
+	}
+	if err := cp.store.UpdateComposeDeployJob(jobID, "deployed", 1, []string{"n1"}, nil); err != nil {
+		t.Fatalf("UpdateComposeDeployJob(deployed): %v", err)
+	}
+	if err := cp.store.UpdateComposeStackStatus(stackID, "deployed"); err != nil {
+		t.Fatalf("UpdateComposeStackStatus: %v", err)
+	}
+
+	// Direct atomic cancel check must return canceled=false
+	canceled, err := cp.store.CancelComposeDeployJob(jobID, 0, nil, []string{"canceled by admin"})
+	if err != nil || canceled {
+		t.Fatalf("expected CancelComposeDeployJob to return (false, nil) for deployed job, got (%v, %v)", canceled, err)
+	}
+
+	// HTTP cancel handler must return 409 and preserve stack status as 'deployed'
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/stacks/jobs/{id}/cancel", cp.handleCancelComposeJob)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/stacks/jobs/"+jobID+"/cancel", nil))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 when canceling already-deployed job, got %d: %s", rec.Code, rec.Body.String())
+	}
+	stack, err := cp.store.GetComposeStackByID(stackID)
+	if err != nil {
+		t.Fatalf("GetComposeStackByID: %v", err)
+	}
+	if stack.Status != "deployed" {
+		t.Fatalf("expected stack status to remain deployed, got %q", stack.Status)
 	}
 }

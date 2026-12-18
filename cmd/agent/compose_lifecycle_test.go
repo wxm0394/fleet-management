@@ -66,6 +66,14 @@ func TestComposeLifecycleHandlersRejectInvalidNames(t *testing.T) {
 
 func TestWriteComposeStackFilesEnvPermissions0600(t *testing.T) {
 	base := t.TempDir()
+	// Pre-create a legacy 0644 .env file to verify os.Chmod tightens existing file permissions to 0600
+	preDir := filepath.Join(base, "my-app")
+	if err := os.MkdirAll(preDir, 0755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(preDir, ".env"), []byte("OLD=1\n"), 0644); err != nil {
+		t.Fatalf("seed 0644 .env: %v", err)
+	}
 	composePath, err := writeComposeStackFiles(base, "my-app", "services: {}\n", "SECRET=123\n", false)
 	if err != nil {
 		t.Fatalf("writeComposeStackFiles: %v", err)

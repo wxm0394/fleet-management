@@ -63,7 +63,15 @@ func (cp *ControlPlane) handleCancelComposeJob(w http.ResponseWriter, r *http.Re
 	}
 
 	errs := append(job.Errors, "canceled by admin")
-	_ = cp.store.UpdateComposeDeployJob(jobID, "canceled", job.CompletedNodes, job.DeployedNodes, errs)
+	canceled, err := cp.store.CancelComposeDeployJob(jobID, job.CompletedNodes, job.DeployedNodes, errs)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !canceled {
+		http.Error(w, "job is no longer running", http.StatusConflict)
+		return
+	}
 	_ = cp.store.UpdateComposeStackStatus(job.StackID, "canceled")
 	cp.recordAudit(r, "compose_cancel", jobID, job.Name, "canceled in-flight deployment", "ok")
 
@@ -255,29 +263,32 @@ func (cp *ControlPlane) handleStackDown(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if len(targetIDs) == 0 {
-		// Fallback for stacks never recorded with deployed_nodes: include all matching nodes (online & offline)
-		for _, n := range allNodes {
-			if nodeMatchesTargetTag(n, stack.TargetTag) {
-				targetIDs = append(targetIDs, n.ID)
-			}
-		}
-	}
 
 	payload, _ := json.Marshal(protocol.ComposeDownRequest{
 		Name:          stack.Name,
 		RemoveVolumes: req.RemoveVolumes,
 	})
 
-	var mu sync.Mutex
+	type onlineTarget struct {
+		id    string
+		label string
+	}
+	var onlineTargets []onlineTarget
 	var stoppedNodes []string
 	var remainingNodes []string
 	var errs []string
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 8)
+	var notes []string
+
+	// Partition revoked / offline / online targets sequentially before spawning goroutines
+	// to avoid data races on errs and remainingNodes.
 	for _, tid := range targetIDs {
+		n, exists := nodeByID[tid]
+		if !exists {
+			notes = append(notes, fmt.Sprintf("%s 已吊销，无法清理", tid))
+			continue
+		}
 		nodeLabel := tid
-		if n, ok := nodeByID[tid]; ok && n.Hostname != "" {
+		if n.Hostname != "" {
 			nodeLabel = n.Hostname
 		}
 		sess, online := cp.sessions.Load(tid)
@@ -286,7 +297,13 @@ func (cp *ControlPlane) handleStackDown(w http.ResponseWriter, r *http.Request) 
 			remainingNodes = append(remainingNodes, tid)
 			continue
 		}
+		onlineTargets = append(onlineTargets, onlineTarget{id: tid, label: nodeLabel})
+	}
 
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+	for _, target := range onlineTargets {
 		wg.Add(1)
 		go func(nodeID, label string) {
 			defer wg.Done()
@@ -333,7 +350,7 @@ func (cp *ControlPlane) handleStackDown(w http.ResponseWriter, r *http.Request) 
 				remainingNodes = append(remainingNodes, nodeID)
 			}
 			mu.Unlock()
-		}(tid, nodeLabel)
+		}(target.id, target.label)
 	}
 	wg.Wait()
 
@@ -350,12 +367,16 @@ func (cp *ControlPlane) handleStackDown(w http.ResponseWriter, r *http.Request) 
 	}
 	cp.recordAudit(r, "compose_down", stack.ID, stack.Name, fmt.Sprintf("remove_volumes=%v delete_record=%v stopped=%d", req.RemoveVolumes, req.DeleteRecord, len(stoppedNodes)), auditStatus)
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	respBody := map[string]any{
 		"ok":            len(errs) == 0,
 		"stopped_nodes": stoppedNodes,
 		"errors":        errs,
-	})
+	}
+	if len(notes) > 0 {
+		respBody["notes"] = notes
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(respBody)
 }
 
 func (cp *ControlPlane) handleDeleteStack(w http.ResponseWriter, r *http.Request) {

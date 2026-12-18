@@ -322,21 +322,26 @@ func TestBatch4AtomicRunningJobIndexAndInstallScriptChecksum(t *testing.T) {
 		t.Fatalf("NewSQLiteStore failed: %v", err)
 	}
 
-	// 1. Partial unique index must reject two concurrent 'running' jobs for the same stack name
-	s1, _ := st.CreateComposeStack("app-a", "all", "services: {}")
-	s2, _ := st.CreateComposeStack("app-a", "all", "services: {}")
+	// 1. Unique stack name index rejects duplicate stack rows, and partial unique index rejects concurrent 'running' jobs
+	s1, err := st.CreateComposeStack("app-a", "all", "services: {}")
+	if err != nil {
+		t.Fatalf("CreateComposeStack(app-a) failed: %v", err)
+	}
+	if _, err := st.CreateComposeStack("app-a", "all", "services: {}"); err == nil {
+		t.Fatal("expected unique index on compose_stacks(name) to reject duplicate app-a")
+	}
 	j1, err := st.CreateComposeDeployJob(s1, "app-a", "all", 1)
 	if err != nil {
 		t.Fatalf("first CreateComposeDeployJob failed: %v", err)
 	}
-	if _, err := st.CreateComposeDeployJob(s2, "app-a", "all", 1); err == nil {
+	if _, err := st.CreateComposeDeployJob(s1, "app-a", "all", 1); err == nil {
 		t.Fatal("expected partial unique index to reject second concurrent running job for app-a")
 	}
 	// Once finished, a new job for the same stack name must be allowed
 	if err := st.UpdateComposeDeployJob(j1, "deployed", 1, []string{"n1"}, nil); err != nil {
 		t.Fatalf("UpdateComposeDeployJob failed: %v", err)
 	}
-	if _, err := st.CreateComposeDeployJob(s2, "app-a", "all", 1); err != nil {
+	if _, err := st.CreateComposeDeployJob(s1, "app-a", "all", 1); err != nil {
 		t.Fatalf("expected new job after prior finished, got error: %v", err)
 	}
 

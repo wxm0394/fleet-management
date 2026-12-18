@@ -353,8 +353,12 @@ func NewSQLiteStore(dbPath string) (*Store, error) {
 	_, _ = db.Exec(`ALTER TABLE nodes ADD COLUMN keepalive_enabled INTEGER DEFAULT 0`)
 	_, _ = db.Exec(`ALTER TABLE nodes ADD COLUMN keepalive_cpu_percent INTEGER DEFAULT 20`)
 	_, _ = db.Exec(`ALTER TABLE compose_stacks ADD COLUMN env_content_encrypted TEXT DEFAULT ''`)
-	_, _ = db.Exec(`ALTER TABLE compose_stacks ADD COLUMN deployed_nodes_json TEXT DEFAULT '[]'`)
+	_, _ = db.Exec(`ALTER TABLE compose_stacks ADD COLUMN deployed_nodes_json TEXT DEFAULT ''`)
 	if err := deduplicateLegacyComposeStacks(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := backfillLegacyComposeStackDeployedNodes(db); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -960,7 +964,7 @@ func (s *Store) CreateComposeStack(name, targetTag, yamlContent string) (string,
 	}
 	now := time.Now().Unix()
 	_, err = s.db.Exec(
-		`INSERT INTO compose_stacks (id, name, target_tag, yaml_content, status, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO compose_stacks (id, name, target_tag, yaml_content, deployed_nodes_json, status, updated_at) VALUES (?, ?, ?, ?, '[]', ?, ?)`,
 		id.String(), name, targetTag, yamlContent, "pending", now,
 	)
 	if err != nil {
@@ -1071,6 +1075,31 @@ func (s *Store) UpdateComposeDeployJob(jobID, status string, completedNodes int,
 		status, completedNodes, string(nodesJSON), string(errsJSON), time.Now().Unix(), jobID,
 	)
 	return err
+}
+
+// CancelComposeDeployJob atomically transitions a running job to canceled.
+// Returns canceled=false if the job already transitioned out of 'running'.
+func (s *Store) CancelComposeDeployJob(jobID string, completedNodes int, deployedNodes, deployErrors []string) (bool, error) {
+	if deployedNodes == nil {
+		deployedNodes = []string{}
+	}
+	if deployErrors == nil {
+		deployErrors = []string{}
+	}
+	nodesJSON, _ := json.Marshal(deployedNodes)
+	errsJSON, _ := json.Marshal(deployErrors)
+	res, err := s.db.Exec(
+		`UPDATE compose_deploy_jobs SET status = 'canceled', completed_nodes = ?, deployed_nodes_json = ?, errors_json = ?, updated_at = ? WHERE id = ? AND status = 'running'`,
+		completedNodes, string(nodesJSON), string(errsJSON), time.Now().Unix(), jobID,
+	)
+	if err != nil {
+		return false, err
+	}
+	aff, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return aff > 0, nil
 }
 
 func (s *Store) GetComposeDeployJob(jobID string) (*ComposeDeployJobRecord, error) {

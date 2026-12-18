@@ -56,15 +56,63 @@ func deduplicateLegacyComposeStacks(db *sql.DB) error {
 		}
 		all = append(all, p)
 	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
 	_ = rows.Close()
 
 	keepByName := make(map[string]string)
 	for _, p := range all {
 		if keepID, exists := keepByName[p.name]; exists {
-			_, _ = db.Exec(`UPDATE compose_deploy_jobs SET stack_id = ? WHERE stack_id = ?`, keepID, p.id)
-			_, _ = db.Exec(`DELETE FROM compose_stacks WHERE id = ?`, p.id)
+			if _, err := db.Exec(`UPDATE compose_deploy_jobs SET stack_id = ? WHERE stack_id = ?`, keepID, p.id); err != nil {
+				return fmt.Errorf("reassign compose_deploy_jobs for duplicate stack %q: %w", p.name, err)
+			}
+			if _, err := db.Exec(`DELETE FROM compose_stacks WHERE id = ?`, p.id); err != nil {
+				return fmt.Errorf("delete duplicate compose_stacks row %q (%s): %w", p.name, p.id, err)
+			}
 		} else {
 			keepByName[p.name] = p.id
+		}
+	}
+	return nil
+}
+
+// backfillLegacyComposeStackDeployedNodes runs once during startup migration for rows
+// where deployed_nodes_json has never been initialized (empty string or NULL).
+// After migration, an explicit '[]' on compose_stacks means no nodes are currently deployed.
+func backfillLegacyComposeStackDeployedNodes(db *sql.DB) error {
+	rows, err := db.Query(`SELECT id FROM compose_stacks WHERE COALESCE(deployed_nodes_json, '') = ''`)
+	if err != nil {
+		return err
+	}
+	var stackIDs []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		stackIDs = append(stackIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	for _, id := range stackIDs {
+		deployedJSON := "[]"
+		var jobRaw string
+		err := db.QueryRow(
+			`SELECT COALESCE(deployed_nodes_json, '[]') FROM compose_deploy_jobs WHERE stack_id = ? AND COALESCE(deployed_nodes_json, '[]') != '[]' ORDER BY created_at DESC, id DESC LIMIT 1`,
+			id,
+		).Scan(&jobRaw)
+		if err == nil && jobRaw != "" {
+			deployedJSON = jobRaw
+		}
+		if _, err := db.Exec(`UPDATE compose_stacks SET deployed_nodes_json = ? WHERE id = ?`, deployedJSON, id); err != nil {
+			return fmt.Errorf("backfill deployed_nodes_json for stack %s: %w", id, err)
 		}
 	}
 	return nil
@@ -190,18 +238,8 @@ func (s *Store) GetStackDeployedNodes(stackID string) ([]string, error) {
 		return nil, err
 	}
 	var ids []string
-	_ = json.Unmarshal([]byte(raw), &ids)
-	if len(ids) > 0 {
-		return ids, nil
-	}
-	// Legacy fallback: check latest job with non-empty deployed_nodes_json
-	var jobRaw string
-	err = s.db.QueryRow(
-		`SELECT COALESCE(deployed_nodes_json, '[]') FROM compose_deploy_jobs WHERE stack_id = ? AND deployed_nodes_json != '[]' ORDER BY created_at DESC LIMIT 1`,
-		stackID,
-	).Scan(&jobRaw)
-	if err == nil {
-		_ = json.Unmarshal([]byte(jobRaw), &ids)
+	if raw != "" {
+		_ = json.Unmarshal([]byte(raw), &ids)
 	}
 	return ids, nil
 }
